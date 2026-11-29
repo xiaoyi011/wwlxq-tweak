@@ -530,6 +530,7 @@ static UIImage* awj_thumb(void) {
 static int g_lic_ok = 0;
 static NSString* g_lic_exp = nil;
 static NSString* g_lock_msg = nil;
+static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* prefill, void (^done)(BOOL, NSString*));
 static int g_lock_alerted = 0;
 static int g_unbind_left = -1;
 
@@ -666,14 +667,7 @@ static void lic_heartbeat(void) {
                     g_t_inv = 0;
                     UIViewController* vc = g_awj_host.rootViewController;
                     if (!vc) return;
-                    UIAlertController* ac = [UIAlertController alertControllerWithTitle:@"提示"
-                                                                               message:g_lock_msg
-                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                    [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
-                    [ac addAction:[UIAlertAction actionWithTitle:@"输入卡密" style:UIAlertActionStyleDefault handler:^(UIAlertAction* a){
-                        lic_activate_dialog(vc, ^(BOOL ok, NSString* m){ });
-                    }]];
-                    [vc presentViewController:ac animated:YES completion:nil];
+                    lic_activate_dialog2(vc, g_lock_msg, nil, ^(BOOL ok, NSString* m){ });
                 });
             }
         }
@@ -807,9 +801,9 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         tf.tintColor = [UIColor colorWithRed:0.2 green:0.7 blue:0.6 alpha:1];
         tf.layer.cornerRadius = 8;
         tf.layer.borderWidth = 1;
-        tf.layer.borderColor = [UIColor colorWithRed:31/255.0 green:58/255.0 blue:95/255.0 alpha:1].CGColor;
+        tf.layer.borderColor = [UIColor colorWithRed:90/255.0 green:150/255.0 blue:220/255.0 alpha:0.5].CGColor;
         tf.font = [UIFont systemFontOfSize:14];
-        tf.placeholder = @"请输入卡密";
+        tf.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"请输入卡密" attributes:@{NSForegroundColorAttributeName:[UIColor colorWithWhite:1 alpha:0.85]}];
         tf.text = prefill ?: @"";
         tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -1807,22 +1801,8 @@ static void awj_build_ui(void) {
     [ball addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
         if (!g_lic_ok) {
             UIViewController* vc = g_awj_host.rootViewController;
-            if (g_lock_msg.length > 0 && vc) {
-                UIAlertController* ac = [UIAlertController alertControllerWithTitle:@"提示"
-                                                                           message:g_lock_msg
-                                                                    preferredStyle:UIAlertControllerStyleAlert];
-                [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
-                [ac addAction:[UIAlertAction actionWithTitle:@"输入卡密" style:UIAlertActionStyleDefault handler:^(UIAlertAction* a){
-                    lic_activate_dialog(vc, ^(BOOL ok, NSString* msg){
-                        if (ok) awj_toggle_panel();
-                    });
-                }]];
-                [vc presentViewController:ac animated:YES completion:nil];
-                return;
-            }
-            lic_activate_dialog(vc, ^(BOOL ok, NSString* msg){
+            lic_activate_dialog2(vc, g_lock_msg.length ? g_lock_msg : nil, nil, ^(BOOL ok, NSString* msg){
                 if (ok) awj_toggle_panel();
-                else LOG("activation failed: %s", msg.UTF8String);
             });
             return;
         }
