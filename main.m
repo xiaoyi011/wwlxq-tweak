@@ -1260,6 +1260,7 @@ static void awj_toggle_panel(void) {
     }
     p.backgroundColor = [UIColor colorWithRed:14/255.0 green:27/255.0 blue:46/255.0 alpha:0.94];
     p.layer.cornerRadius = 14;
+    p.layer.masksToBounds = YES;
     p.layer.borderWidth = 1;
     p.layer.borderColor = [UIColor colorWithRed:90/255.0 green:150/255.0 blue:220/255.0 alpha:0.5].CGColor;
 
