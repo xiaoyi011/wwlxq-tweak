@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -33,6 +34,34 @@ static volatile float g_spd_saved = 0;  // 记忆的加速倍率（>1 自动应�
 static volatile int g_t_sp  = 0;   // 无限银币/SP（持续，按钮 0）
 static volatile int g_t_inv = 0;   // 无敌（持续，按钮 1）
 
+// ---- 服务端下发的面板配置（plan） ----
+static NSDictionary* g_plan = nil;
+static NSDictionary* plan_group(NSString* g) {
+    if (!g_plan) {
+        NSDictionary* saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"awj_plan"];
+        if ([saved isKindOfClass:[NSDictionary class]]) g_plan = saved;
+    }
+    id v = g_plan[g];
+    return [v isKindOfClass:[NSDictionary class]] ? v : @{};
+}
+static BOOL plan_flag(NSString* key, BOOL defv) {
+    id v = plan_group(@"btn")[key];
+    return [v isKindOfClass:[NSNumber class]] ? [v boolValue] : defv;
+}
+static double plan_num(NSString* grp, NSString* key, double defv) {
+    id v = plan_group(grp)[key];
+    return [v isKindOfClass:[NSNumber class]] ? [v doubleValue] : defv;
+}
+static NSString* plan_text(NSString* key, NSString* defv) {
+    id v = plan_group(@"text")[key];
+    return [v isKindOfClass:[NSString class]] ? v : defv;
+}
+static void plan_update(NSDictionary* p) {
+    if (![p isKindOfClass:[NSDictionary class]]) return;
+    g_plan = p;
+    [[NSUserDefaults standardUserDefaults] setObject:p forKey:@"awj_plan"];
+}
+
 #define TAG "[AWJ] "
 static FILE* g_log;
 static void log_file(void) {
@@ -42,16 +71,6 @@ static void log_file(void) {
     if (home) snprintf(path, sizeof(path), "%s/Documents/awj.log", home);
     else snprintf(path, sizeof(path), "/tmp/awj.log");
     g_log = fopen(path, "a");
-}
-
-#define LOGRING 10
-static char g_ring[LOGRING][80];
-static int g_ring_n = 0;
-
-static void ring_add(const char* s) {
-    strncpy(g_ring[g_ring_n % LOGRING], s, 79);
-    g_ring[g_ring_n % LOGRING][79] = 0;
-    g_ring_n++;
 }
 
 #include <stdarg.h>
@@ -64,7 +83,6 @@ static void log_msg(const char* fmt, ...) {
     log_file();
     if (g_log) { fprintf(g_log, TAG "%s\n", buf); fflush(g_log); }
     NSLog(@"[AWJ] %s", buf);
-    ring_add(buf);
 }
 #define LOG(...) log_msg(__VA_ARGS__)
 
@@ -75,15 +93,16 @@ static void*            (*x_assembly_get_image)(void*);
 static const char*      (*x_image_get_name)(void*);
 static void*            (*x_class_from_name)(void*, const char*, const char*);
 static void*            (*x_class_get_method_from_name)(void*, const char*, int);
-static const char*      (*x_class_get_name)(void*);
 static void*            (*x_object_get_class)(void*);
 static void*            (*x_class_get_field_from_name)(void*, const char*);
-static size_t           (*x_field_get_offset)(void*);
 static void             (*x_field_static_get_value)(void*, void*);
 static void             (*x_field_get_value)(void*, void*, void*);
 static void             (*x_field_set_value)(void*, void*, void*);
 static void*            (*x_string_new)(const char*);
 static void*            (*x_runtime_invoke)(void*, void*, void**, void**);
+
+static void lic_post(NSString* path, NSDictionary* body, void (^cb)(NSDictionary*));
+static NSString* awj_device_id(void);
 
 static void* sym(const char* name) {
     void* p = dlsym(RTLD_DEFAULT, name);
@@ -110,10 +129,8 @@ static int resolve_api(void) {
     RESOLVE(x_image_get_name, "il2cpp_image_get_name");
     RESOLVE(x_class_from_name, "il2cpp_class_from_name");
     RESOLVE(x_class_get_method_from_name, "il2cpp_class_get_method_from_name");
-    RESOLVE(x_class_get_name, "il2cpp_class_get_name");
     RESOLVE(x_object_get_class, "il2cpp_object_get_class");
     RESOLVE(x_class_get_field_from_name, "il2cpp_class_get_field_from_name");
-    RESOLVE(x_field_get_offset, "il2cpp_field_get_offset");
     RESOLVE(x_field_static_get_value, "il2cpp_field_static_get_value");
     RESOLVE(x_field_get_value, "il2cpp_field_get_value");
     RESOLVE(x_field_set_value, "il2cpp_field_set_value");
@@ -127,13 +144,14 @@ static void* g_image;
 static void* g_dv_class;           // BattleDebugActionView 类
 static void* g_main_panel_field;   // BattleDefine.mainPanel (static)
 static void* g_view_field;         // BattleMainPanel.battleDebugActionView
-static size_t g_view_offset;
 static void* g_m_kill_monster;     // BattleDebugActionView.OnKillMonster
-static void* g_m_cheat;            // BattleDebugActionView.OnCheatClick
-static void* g_m_kill_robot;       // BattleDebugActionView.OnKillRobotClick
+static void* g_m_place_hero;       // BattleDebugActionView.OnPlaceHeroClick
+static void* g_f_hero_input;       // BattleDebugActionView.placeHeroInput
+static void* g_m_unlock_grid;      // BattleDebugActionView.OnUnlockAllGridClick
 static void* g_bpvp_field;         // BaseViewExtend.battlePvpProxy (static)
 static void* g_m_set_result;       // BattlePvpProxy.SetBattleResult(BattleResult, bool)
 static void* g_bproxy_field;       // BattlePvpProxy.battleProxy (instance)
+static void* g_f_pet_wave_time;             // protectPetWaveStartTime
 static void* g_m_is_pvp;           // BattleProxy.IsPvp()
 static void* g_level_field;        // BaseViewExtend.battleLevelProxy (static)
 static void* g_maxround_field;     // BattleLevelProxy.maxRound
@@ -145,16 +163,11 @@ static void* g_maxframes_field;    // BattleLockStepCtrl.maxLogicFramesPerTick
 static void* g_speed_field;        // BattleLockStepCtrl.speedUpRate
 static void* g_lua_input_field;    // BattleDebugActionView.luaCodeInput
 static void* g_m_exec_lua;         // BattleDebugActionView.OnExecuteLuaClick
-static void* g_m_get_entity;       // BattleEntityProxy.GetEntity
 static void* g_proxy_field;        // BattleReduceHpCtrl.battleEntityProxy
-static size_t g_proxy_offset;
 
 static void* class_of(void* image, const char* name) {
     return x_class_from_name(image, "Game.Bussiness", name);
 }
-
-static char  g_img_hint[150];
-static int   g_img_count = 0;
 
 static void* find_image(const char* prefix) {
     void* d = x_domain_get();
@@ -162,8 +175,6 @@ static void* find_image(const char* prefix) {
     size_t cnt = 0;
     void** asms = x_domain_get_assemblies(d, &cnt);
     if (!asms) return NULL;
-    g_img_count = (int)cnt;
-    g_img_hint[0] = 0;
 
     void* exact = NULL;
     void* loose = NULL;
@@ -172,11 +183,6 @@ static void* find_image(const char* prefix) {
         if (!img) continue;
         const char* nm = x_image_get_name(img);
         if (!nm) continue;
-
-        if (strstr(nm, "CSharp") && strlen(g_img_hint) < 120) {
-            if (g_img_hint[0]) strncat(g_img_hint, ",", sizeof(g_img_hint)-strlen(g_img_hint)-1);
-            strncat(g_img_hint, nm, sizeof(g_img_hint)-strlen(g_img_hint)-1);
-        }
 
         if (strcmp(nm, "Assembly-CSharp.dll") == 0) exact = img;
         else if (!loose && !strstr(nm, "firstpass") &&
@@ -211,15 +217,12 @@ typedef struct {
 static const GmBtn kGmBtns[] = {
     {"无限银币",              "OnSpClick", 0, 0},
     {"无敌",                  "OnSelfInvulnerableStationClick", 0, 0},
-    {"停止移动",              "OnStopMonsterMoveClicked", 0, 0},
 };
 
 #define GM_BTN_COUNT ((int)(sizeof(kGmBtns) / sizeof(kGmBtns[0])))
 static void* g_gm_fn[GM_BTN_COUNT];
 
 static int g_miss_logged = 0;
-static int g_img_logged = 0;
-static unsigned g_cls_mask = 0;
 
 static int resolve_game(void) {
     g_image = find_image("Assembly-CSharp");
@@ -228,21 +231,15 @@ static int resolve_game(void) {
         return 0;
     }
 
-    if (!g_img_logged) {
-        g_img_logged = 1;
-        LOG("img ok n=%d hint=%s", g_img_count, g_img_hint);
-    }
-
     void* bd  = class_of(g_image, "BattleDefine");
     void* mp  = class_of(g_image, "BattleMainPanel");
     void* dv  = class_of(g_image, "BattleDebugActionView");
     void* rc  = class_of(g_image, "BattleReduceHpCtrl");
     void* ep  = class_of(g_image, "BattleEntityProxy");
-    g_cls_mask = (bd?1:0) | (mp?2:0) | (dv?4:0) | (rc?8:0) | (ep?16:0);
     if (!bd || !mp || !dv || !rc || !ep) {
         if (g_miss_logged < 3) {
             g_miss_logged++;
-            LOG("miss class mask=%u hint=%s", g_cls_mask, g_img_hint);
+            LOG("miss class check");
         }
         return 0;
     }
@@ -251,15 +248,13 @@ static int resolve_game(void) {
     g_view_field       = x_class_get_field_from_name(mp, "battleDebugActionView");
     g_proxy_field      = x_class_get_field_from_name(rc, "battleEntityProxy");
     if (!g_main_panel_field || !g_view_field || !g_proxy_field) return 0;
-    g_view_offset      = x_field_get_offset(g_view_field);
-    g_proxy_offset     = x_field_get_offset(g_proxy_field);
 
     void* m1 = x_class_get_method_from_name(dv, "OnKillMonster", 0);
     void* m2 = x_class_get_method_from_name(dv, "OnCheatClick", 0);
     void* m3 = x_class_get_method_from_name(dv, "OnKillRobotClick", 1);
     void* m4 = x_class_get_method_from_name(ep, "GetEntity", 1);
     if (!m1 || !m2 || !m3 || !m4) return 0;
-    g_m_kill_monster = m1; g_m_cheat = m2; g_m_kill_robot = m3; g_m_get_entity = m4;
+    g_m_kill_monster = m1;
     g_dv_class = dv;
 
     void* bve = class_of(g_image, "BaseViewExtend");
@@ -269,11 +264,17 @@ static int resolve_game(void) {
     if (bpp) {
         g_m_set_result = x_class_get_method_from_name(bpp, "SetBattleResult", 2);
         g_bproxy_field = x_class_get_field_from_name(bpp, "battleProxy");
+        g_f_pet_wave_time = x_class_get_field_from_name(bpp, "protectPetWaveStartTime");
     }
     if (bp) g_m_is_pvp = x_class_get_method_from_name(bp, "IsPvp", 0);
 
     g_lua_input_field = x_class_get_field_from_name(dv, "luaCodeInput");
     g_m_exec_lua = x_class_get_method_from_name(dv, "OnExecuteLuaClick", 0);
+    g_m_place_hero = x_class_get_method_from_name(dv, "OnPlaceHeroClick", 0);
+    g_f_hero_input = x_class_get_field_from_name(dv, "placeHeroInput");
+    g_m_unlock_grid = x_class_get_method_from_name(dv, "OnUnlockAllGridClick", 0);
+    if (!g_m_unlock_grid) g_m_unlock_grid = x_class_get_method_from_name(dv, "OnHelpOpenGridClick", 0);
+    LOG("hero api: place=%d input=%d grid=%d", g_m_place_hero != NULL, g_f_hero_input != NULL, g_m_unlock_grid != NULL);
     LOG("cmd box: field=%d method=%d strnew=%d", g_lua_input_field != NULL,
         g_m_exec_lua != NULL, x_string_new != NULL);
 
@@ -339,14 +340,6 @@ static void invoke0(void* method, void* obj, const char* what) {
 static volatile int g_auto = 0;
 static volatile int g_pending = 0;
 
-static int g_udp_fd = -1;
-static struct sockaddr_in g_peer;
-static socklen_t g_peer_len = 0;
-
-static void reply(const char* msg) {
-    if (g_udp_fd >= 0 && g_peer_len > 0)
-        sendto(g_udp_fd, msg, strlen(msg), 0, (struct sockaddr*)&g_peer, g_peer_len);
-}
 
 static void do_clear(void) {
     void* v = view();
@@ -355,12 +348,6 @@ static void do_clear(void) {
     LOG("clear done");
 }
 
-static void do_cheat(void) {
-    void* v = view();
-    if (!v) { LOG("cheat: no view"); return; }
-    invoke0(g_m_cheat, v, "cheat");
-    LOG("cheat done");
-}
 
 static int is_pvp_battle(void) {
     // 返回 1=PVP, 0=非PVP, -1=无法判断
@@ -428,51 +415,6 @@ static void run_on_main(void (^block)(void)) {
     dispatch_async(dispatch_get_main_queue(), block);
 }
 
-static void handle(const char* cmd) {
-    if (!g_m_kill_monster) { resolve_api(); resolve_game(); }
-    if (!strcmp(cmd, "1")) { reply("ok:clear"); run_on_main(^{ do_clear(); }); }
-    else if (!strcmp(cmd, "2")) { reply("ok:cheat"); run_on_main(^{ do_cheat(); }); }
-    else if (!strcmp(cmd, "3")) { reply("ok:win"); run_on_main(^{ do_win(); }); }
-    else if (!strcmp(cmd, "a1")) { g_auto = 1; LOG("auto on"); reply("ok:auto1"); }
-    else if (!strcmp(cmd, "a0")) { g_auto = 0; LOG("auto off"); reply("ok:auto0"); }
-    else if (!strcmp(cmd, "s")) {
-        char b[160];
-        snprintf(b, sizeof(b), "ready=%d mask=%u img=%d n=%d auto=%d battle=%d",
-                 g_m_kill_monster != NULL, g_cls_mask, g_image != NULL,
-                 g_img_count, g_auto, view() != NULL);
-        LOG("status %s", b);
-        reply(b);
-    }
-    else if (!strcmp(cmd, "i")) {
-        reply(g_img_hint[0] ? g_img_hint : "no-csharp-image");
-    }
-    else if (!strcmp(cmd, "u1")) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (g_awj_ball) { g_awj_ball.hidden = NO; } else { awj_build_ui(); }
-        });
-        reply("ok:ui1");
-    }
-    else if (!strcmp(cmd, "u0")) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (g_awj_ball) g_awj_ball.hidden = YES;
-            if (g_awj_panel) { [g_awj_panel removeFromSuperview]; g_awj_panel = nil; }
-        });
-        reply("ok:ui0");
-    }
-    else if (!strcmp(cmd, "l")) {
-        char b[300];
-        b[0] = 0;
-        int total = g_ring_n < LOGRING ? g_ring_n : LOGRING;
-        for (int k = 0; k < total; k++) {
-            int idx = (g_ring_n - 1 - k + LOGRING * 4) % LOGRING;
-            strncat(b, g_ring[idx], sizeof(b) - strlen(b) - 2);
-            strncat(b, "|", sizeof(b) - strlen(b) - 1);
-            if (strlen(b) > 200) break;
-        }
-        reply(b[0] ? b : "empty");
-    }
-    else { LOG("unknown cmd: %s", cmd); reply("err:unknown"); }
-}
 
 static void* auto_thread(void* arg) {
     (void)arg;
@@ -498,39 +440,6 @@ static void* auto_thread(void* arg) {
     return NULL;
 }
 
-static void* udp_thread(void* arg) {
-    (void)arg;
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) { LOG("socket failed"); return NULL; }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons(27043);
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(fd, (struct sockaddr*)&a, sizeof(a)) != 0) {
-        LOG("udp bind 27043 failed");
-        close(fd);
-        return NULL;
-    }
-    LOG("udp listening on 27043");
-    g_udp_fd = fd;
-    char buf[64];
-    for (;;) {
-        struct sockaddr_in peer;
-        socklen_t pl = sizeof(peer);
-        ssize_t n = recvfrom(fd, buf, sizeof(buf)-1, 0, (struct sockaddr*)&peer, &pl);
-        if (n <= 0) continue;
-        g_peer = peer;
-        g_peer_len = pl;
-        buf[n] = 0;
-        while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r' || buf[n-1] == ' ')) buf[--n] = 0;
-        LOG("cmd: %s", buf);
-        handle(buf);
-    }
-    return NULL;
-}
 
 // ---------------- 游戏内悬浮面板 ----------------
 static UIWindow* g_awj_host;
@@ -659,7 +568,7 @@ static void lic_post(NSString* path, NSDictionary* body, void (^cb)(NSDictionary
     req.HTTPMethod = @"POST";
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    req.timeoutInterval = 8;
+    req.timeoutInterval = 20;
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
         NSDictionary* j = nil;
         if (data) {
@@ -695,6 +604,33 @@ static uint64_t awj_self_hash(void) {
     return 0;
 }
 
+static double awj_now(void) { return [[NSDate date] timeIntervalSince1970]; }
+
+// 记录服务器下发的到期时间 + 最后在线时间（防回拨用）
+static void awj_save_expire(long long exp) {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    if (exp > 0) [d setObject:@(exp) forKey:@"awj_license_exp_at"];
+    [d setDouble:awj_now() forKey:@"awj_last_seen"];
+    [d setDouble:awj_now() forKey:@"awj_last_verify"];
+}
+
+// 纯本地判定：有 token 且未到本地到期时间即放行（服务器挂/断网也能用）
+static BOOL awj_local_valid(void) {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    NSString* tok = [d stringForKey:@"awj_license_key"];
+    if (tok.length == 0) return NO;
+    double now = awj_now();
+    double last = [d doubleForKey:@"awj_last_seen"];
+    if (last > 0 && now + 300 < last) {          // 系统时间被回拨
+        g_lock_msg = @"系统时间异常，请校准时间后重试";
+        LOG("clock tampered: now=%.0f last=%.0f", now, last);
+        return NO;
+    }
+    NSNumber* en = [d objectForKey:@"awj_license_exp_at"];
+    long long exp = en ? [en longLongValue] : 0;
+    return exp > 0 && (long long)now < exp;
+}
+
 static void lic_heartbeat(void) {
     NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
     NSString* tok = [d stringForKey:@"awj_license_key"];
@@ -707,10 +643,12 @@ static void lic_heartbeat(void) {
              @{@"token": tok, @"device": awj_device_id(), @"ver": ver, @"hash": hashStr},
              ^(NSDictionary* r){
         if ([r[@"ok"] boolValue]) {
-            if (!g_lic_ok) LOG("license restored by heartbeat");
-            g_lic_ok = 1;
-            g_lock_msg = nil;
-            g_lock_alerted = 0;
+            if (r[@"expire"] && [r[@"expire"] longLongValue] > 0) awj_save_expire([r[@"expire"] longLongValue]);
+            else [[NSUserDefaults standardUserDefaults] setDouble:awj_now() forKey:@"awj_last_seen"];
+            long long exp = [[NSUserDefaults standardUserDefaults] objectForKey:@"awj_license_exp_at"]
+                            ? [[[NSUserDefaults standardUserDefaults] objectForKey:@"awj_license_exp_at"] longLongValue] : 0;
+            g_lic_ok = (tok.length > 0 && (exp == 0 || (long long)awj_now() < exp)) ? 1 : 0;
+            if (g_lic_ok) { g_lock_msg = nil; g_lock_alerted = 0; }
             return;
         }
         if (![r[@"ok"] boolValue] && [r[@"lock"] boolValue]) {
@@ -746,15 +684,32 @@ static void lic_check(void) {
     NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
     NSString* tok = [d stringForKey:@"awj_license_key"];
     if (tok.length == 0) { g_lic_ok = 0; return; }
+    // 1) 本地先判定：服务器挂了 / 无网络也能继续用
+    g_lic_ok = awj_local_valid() ? 1 : 0;
+    if (g_lic_ok) g_lic_exp = [d stringForKey:@"awj_license_expire"];
     lic_post(@"/api/check", @{@"token": tok, @"device": awj_device_id()}, ^(NSDictionary* r){
+        NSString* msg = r[@"msg"];
+        if ([msg isEqualToString:@"网络错误"]) {           // 网络失败：保持本地判定
+            LOG("check net fail, keep local=%d", g_lic_ok);
+            return;
+        }
         if ([r[@"ok"] boolValue]) {
-            g_lic_ok = 1;
-            g_lic_exp = r[@"expire_text"];
+            long long exp = [r[@"expire"] longLongValue];
+            awj_save_expire(exp);
+            g_lic_ok = (exp > 0 && (long long)awj_now() < exp) ? 1 : (exp == 0 ? 1 : 0);
+            g_lic_exp = r[@"expire_text"] ?: g_lic_exp;
             if (r[@"unbind_left"]) g_unbind_left = [r[@"unbind_left"] intValue];
+            if (r[@"plan"]) plan_update(r[@"plan"]);
             [d setObject:g_lic_exp ?: @"" forKey:@"awj_license_expire"];
+            if (!g_lic_ok) g_lock_msg = @"授权已到期，请续费";
+        } else if ([r[@"lock"] boolValue]) {
+            g_lic_ok = 0;
+            g_lock_msg = r[@"msg"] ?: @"授权已失效，请购买正版";
         } else {
             g_lic_ok = 0;
-            g_lock_msg = r[@"msg"] ?: @"授权已失效，请重新激活";
+            g_lock_msg = r[@"msg"] ?: @"授权无效，请重新激活";
+            [d removeObjectForKey:@"awj_license_key"];
+            [d removeObjectForKey:@"awj_license_exp_at"];
         }
         LOG("license check ok=%d", g_lic_ok);
     });
@@ -800,6 +755,7 @@ static void lic_do_activate(void) {
             NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
             [d setObject:r[@"token"] ?: @"" forKey:@"awj_license_key"];
             [d setObject:r[@"expire_text"] ?: @"" forKey:@"awj_license_expire"];
+            awj_save_expire([r[@"expire"] longLongValue]);
             g_lic_ok = 1;
             g_lic_exp = r[@"expire_text"];
             if (r[@"unbind_left"]) g_unbind_left = [r[@"unbind_left"] intValue];
@@ -869,10 +825,10 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         [d addSubview:errLab];
 
         UILabel* qq = [[UILabel alloc] initWithFrame:CGRectMake(0, 110, w, 18)];
-        qq.text = @"正版QQ群：996078023";
+        qq.text = @"QQ群：996078023";
         qq.textAlignment = NSTextAlignmentCenter;
-        qq.textColor = [UIColor colorWithWhite:0.65 alpha:1];
-        qq.font = [UIFont systemFontOfSize:11];
+        qq.textColor = UIColor.whiteColor;
+        qq.font = [UIFont boldSystemFontOfSize:11];
         [d addSubview:qq];
 
         UIButton* closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -936,6 +892,44 @@ static void gm_call2(int idx, int quiet) {
 }
 
 static void gm_call(int idx) { gm_call2(idx, 0); }
+
+// 召唤英雄：往 placeHeroInput 填 "<名字> <星级>" 再点上阵按钮
+static void do_summon_hero(const char* text) {
+    ensure_resolved();
+    void* v = view();
+    if (!v) { LOG("summon(%s): no view (not in battle?)", text); return; }
+    if (!g_m_place_hero || !g_f_hero_input) { LOG("summon(%s): api missing", text); return; }
+    void* inp = NULL;
+    x_field_get_value(v, g_f_hero_input, &inp);
+    if (!inp) { LOG("summon(%s): no input object", text); return; }
+    void* cls = x_object_get_class(inp);
+    void* setter = cls ? x_class_get_method_from_name(cls, "set_text", 1) : NULL;
+    if (!setter) { LOG("summon(%s): no set_text", text); return; }
+    void* s = x_string_new(text);
+    void* p[1] = { s };
+    void* e = NULL;
+    x_runtime_invoke(setter, inp, p, &e);
+    LOG("summon(%s): set_text exc=%d", text, e != NULL);
+    if (e) return;
+    void* e2 = NULL;
+    x_runtime_invoke(g_m_place_hero, v, NULL, &e2);
+    LOG("summon(%s): click exc=%d", text, e2 != NULL);
+}
+
+// 扩建城墙格子
+static void do_unlock_grid(void) {
+    ensure_resolved();
+    void* v = view();
+    if (!v) { LOG("grid: no view"); return; }
+    if (!g_m_unlock_grid && g_dv_class)
+        g_m_unlock_grid = x_class_get_method_from_name(g_dv_class, "OnUnlockAllGridClick", 0);
+    if (!g_m_unlock_grid && g_dv_class)
+        g_m_unlock_grid = x_class_get_method_from_name(g_dv_class, "OnHelpOpenGridClick", 0);
+    if (!g_m_unlock_grid) { LOG("grid: api missing"); return; }
+    void* e = NULL;
+    x_runtime_invoke(g_m_unlock_grid, v, NULL, &e);
+    LOG("grid: exc=%d", e != NULL);
+}
 
 static void exec_cmd(const char* cmd) {
     void* v = view();
@@ -1025,31 +1019,225 @@ static void awj_flash(UIButton* b) {
                    dispatch_get_main_queue(), ^{ b.backgroundColor = awj_off_color(); });
 }
 
+static UITapGestureRecognizer* g_awj_tap_out;
+
+// ---- 宠物倒计时：到点执行一次 PVP 判胜 ----
+static volatile int cdRunning = 0, cdRemain = 0, cdAuto = 0, cdLastPet = 0;
+static int cdMinCfg = 3, cdSecCfg = 0;
+static volatile int g_pet_mode = 1;   // 服务器下发：0=关闭宠物自动判定，非0=开启
+static UILabel* cdBtnLab2 = nil;
+
+
+// 保卫宠物判定：只看 protectPetWaveStartTime（波次开始时间）
+// 大厅 / 主线 / 退出战斗后恒为 0，只有保卫宠物开打才有值
+static int is_pet_battle(void) {
+    if (g_pet_mode == 0) return 0;              // 服务器可远程关闭
+    if (!g_bpvp_field || !g_f_pet_wave_time) return 0;
+    if (!x_field_static_get_value || !x_field_get_value) return 0;
+    void* pp = NULL;
+    x_field_static_get_value(g_bpvp_field, &pp);
+    if (!pp) return 0;
+    int64_t pwave = 0;
+    x_field_get_value(pp, g_f_pet_wave_time, &pwave);
+    return pwave != 0;
+}
+
+static void cd_update_label(void) {
+    if (!cdBtnLab2) return;
+    NSString* s = cdRunning
+        ? [NSString stringWithFormat:@"%02d:%02d", cdRemain / 60, cdRemain % 60]
+        : (cdRemain == 0 && cdLastPet == -1 ? @"已执行" : @"开始");
+    cdBtnLab2.text = s;
+}
+
+
+static void cfg_poll(void) {
+    static int n = 0;
+    if ((n++ % 10) != 0) return;
+    lic_post(@"/api/cfg", @{@"device": awj_device_id()}, ^(NSDictionary* r){
+        if ([r[@"petmode"] respondsToSelector:@selector(intValue)]) {
+            int m = [r[@"petmode"] intValue];
+            if (m >= 0 && m <= 99) g_pet_mode = m;
+        }
+    });
+}
+
+static int cd_cap(void) {
+    int m = (int)plan_num(@"limits", @"cd_min_max", 9);
+    int s = (int)plan_num(@"limits", @"cd_sec_max", 55);
+    if (m < 0) m = 0; if (m > 99) m = 99;
+    if (s < 0) s = 0; if (s > 59) s = 59;
+    return m * 60 + s;
+}
+
+static void cd_tick(void) {
+    cfg_poll();
+    // 自动模式：进入宠物战的那一拍自动开倒计时
+    if (cdAuto) {
+        int pet = is_pet_battle();
+        if (pet == 1 && cdLastPet == 0 && !cdRunning) {
+            cdRemain = cdMinCfg * 60 + cdSecCfg;
+    if (cdRemain > cd_cap()) cdRemain = cd_cap();
+            if (cdRemain > cd_cap()) cdRemain = cd_cap();
+            cdRunning = 1;
+        }
+        // 离开保卫宠物（回到大厅）→ 自动模式下的倒计时立即停掉
+        if (pet == 0 && cdRunning) {
+            cdRunning = 0;
+            LOG("cd stopped: left pet battle");
+        }
+        cdLastPet = pet;
+    } else {
+        cdLastPet = 0;
+    }
+    if (cdRunning) {
+        if (cdRemain > 0) cdRemain--;
+        if (cdRemain <= 0) {
+            cdRunning = 0;
+            cdLastPet = -1;
+            LOG("countdown done -> win");
+            run_on_main(^{ do_win(); });
+        }
+    }
+    cd_update_label();
+}
+
+static UILabel* g_cdMinLab = nil;
+static UILabel* g_cdSecLab = nil;
+static id g_cd_tapper = nil;
+
+@interface AWJCdTap : NSObject
+@property (nonatomic) CGFloat accMin;
+@property (nonatomic) CGFloat accSec;
+@end
+@implementation AWJCdTap
+- (void)tapMin {
+    cdMinCfg = (cdMinCfg + 1) % 10;
+    if (g_cdMinLab) g_cdMinLab.text = [NSString stringWithFormat:@"%02d分", cdMinCfg];
+    [[NSUserDefaults standardUserDefaults] setInteger:cdMinCfg forKey:@"cd_min"];
+}
+- (void)tapSec {
+    cdSecCfg = (cdSecCfg + 5) % 60;
+    if (g_cdSecLab) g_cdSecLab.text = [NSString stringWithFormat:@"%02d秒", cdSecCfg];
+    [[NSUserDefaults standardUserDefaults] setInteger:cdSecCfg forKey:@"cd_sec"];
+}
+
+// 上下滑动调整（上滑 +1）
+- (void)panMin:(UIPanGestureRecognizer*)g {
+    if (g.state == UIGestureRecognizerStateBegan) { self.accMin = 0; return; }
+    if (g.state != UIGestureRecognizerStateChanged) return;
+    self.accMin += [g translationInView:g.view].y;
+    [g setTranslation:CGPointZero inView:g.view];
+    while (self.accMin <= -16) {
+        self.accMin += 16;
+        cdMinCfg = (cdMinCfg + 1) % 10;
+        if (g_cdMinLab) g_cdMinLab.text = [NSString stringWithFormat:@"%02d分", cdMinCfg];
+        [[NSUserDefaults standardUserDefaults] setInteger:cdMinCfg forKey:@"cd_min"];
+    }
+    while (self.accMin >= 16) {
+        self.accMin -= 16;
+        cdMinCfg = (cdMinCfg + 9) % 10;
+        if (g_cdMinLab) g_cdMinLab.text = [NSString stringWithFormat:@"%02d分", cdMinCfg];
+        [[NSUserDefaults standardUserDefaults] setInteger:cdMinCfg forKey:@"cd_min"];
+    }
+}
+- (void)panSec:(UIPanGestureRecognizer*)g {
+    if (g.state == UIGestureRecognizerStateBegan) { self.accSec = 0; return; }
+    if (g.state != UIGestureRecognizerStateChanged) return;
+    self.accSec += [g translationInView:g.view].y;
+    [g setTranslation:CGPointZero inView:g.view];
+    while (self.accSec <= -12) {
+        self.accSec += 12;
+        cdSecCfg = (cdSecCfg + 1) % 60;
+        if (g_cdSecLab) g_cdSecLab.text = [NSString stringWithFormat:@"%02d秒", cdSecCfg];
+        [[NSUserDefaults standardUserDefaults] setInteger:cdSecCfg forKey:@"cd_sec"];
+    }
+    while (self.accSec >= 12) {
+        self.accSec -= 12;
+        cdSecCfg = (cdSecCfg + 59) % 60;
+        if (g_cdSecLab) g_cdSecLab.text = [NSString stringWithFormat:@"%02d秒", cdSecCfg];
+        [[NSUserDefaults standardUserDefaults] setInteger:cdSecCfg forKey:@"cd_sec"];
+    }
+}
+@end
+
+static void awj_toggle_panel(void);
+
+@interface AWJOutsideTap : NSObject <UIGestureRecognizerDelegate>
+@end
+@implementation AWJOutsideTap
+- (void)handleTap:(UITapGestureRecognizer*)g { awj_toggle_panel(); }   // 面板外点击 → 关闭
+- (BOOL)gestureRecognizer:(UIGestureRecognizer*)g shouldReceiveTouch:(UITouch*)t {
+    if (!g_awj_panel) return NO;
+    CGPoint pt = [t locationInView:g_awj_panel.superview];
+    return !CGRectContainsPoint(g_awj_panel.frame, pt);   // 只接面板外的点击
+}
+@end
+static AWJOutsideTap* g_tap_delegate;
+
+static UIScrollView* g_panel_sv = nil;
+
+static void awj_close_ui_panel(void) {
+    if (g_awj_panel) {
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];   // 记住面板位置
+        [d setFloat:g_awj_panel.frame.origin.x forKey:@"awj_panel_x"];
+        [d setFloat:g_awj_panel.frame.origin.y forKey:@"awj_panel_y"];
+        if (g_panel_sv) [d setFloat:g_panel_sv.contentOffset.y forKey:@"awj_panel_scroll"];
+        [g_awj_panel removeFromSuperview];
+        g_awj_panel = nil;
+        g_panel_sv = nil;
+    }
+    if (g_awj_tap_out) {
+        [g_awj_host removeGestureRecognizer:g_awj_tap_out];
+        g_awj_tap_out = nil;
+    }
+}
+
 static void awj_toggle_panel(void) {
     if (!g_awj_host) return;
     ensure_resolved();
     LOG("panel open ready=%d battle=%d", g_m_kill_monster != NULL, view() != NULL);
     if (g_awj_panel) {
-        [g_awj_panel removeFromSuperview];
-        g_awj_panel = nil;
+        awj_close_ui_panel();
         return;
     }
 
     CGFloat w = 300;
-    int gridItems = GM_BTN_COUNT + 2;
+    int gridItems = 0;
+    if (plan_flag(@"win", YES))  gridItems++;
+    if (plan_flag(@"auto", YES)) gridItems++;
+    if (plan_flag(@"sp", YES))   gridItems++;
+    if (plan_flag(@"inv", YES))  gridItems++;
+    if (plan_flag(@"loki", YES)) gridItems++;
+    if (plan_flag(@"thor", YES)) gridItems++;
+    if (plan_flag(@"grid", YES)) gridItems++;
+    if (plan_flag(@"attr", YES)) gridItems++;
+    if (gridItems < 1) gridItems = 1;
     int gridRows = (gridItems + 1) / 2;
     CGFloat footerH = 36;
     CGFloat gridH = (CGFloat)gridRows * 46.0f;
     CGFloat rowH = 40.0f;
     CGFloat attrRowH = 46.0f;
     CGFloat attrH = 6 * attrRowH;
-    CGFloat contentH = gridH + 16 + rowH + attrH + attrRowH + 12;
+    CGFloat contentH = gridH + 2 + rowH + attrH + attrRowH + 60;
     CGFloat sw = g_awj_host.bounds.size.width;
     CGFloat sh = g_awj_host.bounds.size.height;
     // 只露出 1 个属性行，其余靠滚动
-    CGFloat hgt = MIN(36 + gridH + 16 + rowH + 1 * attrRowH + footerH + 8, sh * 0.8f);
+    // 面板只显示到「加速」那一栏，其余（属性/怪物血量）靠滚动查看
+    CGFloat hgt = MIN(36 + gridH + 2 + rowH + footerH + 12, sh * 0.8f);
 
     UIView* p = [[UIView alloc] initWithFrame:CGRectMake((sw - w) / 2, (sh - hgt) / 2, w, hgt)];
+    // 恢复上次拖动后的位置
+    NSUserDefaults* ud0 = [NSUserDefaults standardUserDefaults];
+    if ([ud0 objectForKey:@"awj_panel_x"] != nil) {
+        CGFloat px = [ud0 floatForKey:@"awj_panel_x"];
+        CGFloat py = [ud0 floatForKey:@"awj_panel_y"];
+        if (px >= -w * 0.5 && px <= sw - 40 && py >= 0 && py <= sh - 60) {
+            CGRect f = p.frame;
+            f.origin = CGPointMake(px, py);
+            p.frame = f;
+        }
+    }
     p.backgroundColor = [UIColor colorWithRed:14/255.0 green:27/255.0 blue:46/255.0 alpha:0.94];
     p.layer.cornerRadius = 14;
     p.layer.borderWidth = 1;
@@ -1060,7 +1248,7 @@ static void awj_toggle_panel(void) {
     awj_make_draggable(bar, p);
 
     UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(0, 6, w, 24)];
-    title.text = @"小逸";
+    title.text = plan_text(@"title", @"小逸");
     title.textAlignment = NSTextAlignmentCenter;
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:17];
@@ -1080,6 +1268,14 @@ static void awj_toggle_panel(void) {
     sv.showsVerticalScrollIndicator = YES;
     sv.contentSize = CGSizeMake(w, contentH);
     [p addSubview:sv];
+    g_panel_sv = sv;
+    {
+        NSUserDefaults* uds = [NSUserDefaults standardUserDefaults];   // 恢复上次滚动位置
+        if ([uds objectForKey:@"awj_panel_scroll"] != nil) {
+            CGFloat y = [uds floatForKey:@"awj_panel_scroll"];
+            if (y > 0 && y < contentH) [sv setContentOffset:CGPointMake(0, y) animated:NO];
+        }
+    }
 
     __block int gr = 0, gc = 0;
     CGFloat bw = (w - 28) / 2.0f;
@@ -1093,15 +1289,7 @@ static void awj_toggle_panel(void) {
         [sv addSubview:b];
     };
 
-    UIButton* autoBtn = awj_btn(@"自动清场", awj_off_color(), ^{});
-    autoBtn.backgroundColor = g_auto ? awj_on_color() : awj_off_color();
-    place(autoBtn);
-    [autoBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
-        g_auto = !g_auto;
-        autoBtn.backgroundColor = g_auto ? awj_on_color() : awj_off_color();
-        LOG("auto=%d", g_auto);
-    }] forControlEvents:UIControlEventTouchUpInside];
-
+    if (plan_flag(@"win", YES)) {
     UIButton* winBtn = awj_btn(@"PVP直接判胜", awj_off_color(), ^{
         ensure_resolved();
         LOG("tap: win");
@@ -1114,28 +1302,28 @@ static void awj_toggle_panel(void) {
                        dispatch_get_main_queue(), ^{ awj_flash(winBtn); });
     }] forControlEvents:UIControlEventTouchUpInside];
 
+    }
+    if (plan_flag(@"auto", YES)) {
+    UIButton* autoBtn = awj_btn(@"自动清场", awj_off_color(), ^{});
+    autoBtn.backgroundColor = g_auto ? awj_on_color() : awj_off_color();
+    place(autoBtn);
+    [autoBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+        g_auto = !g_auto;
+        autoBtn.backgroundColor = g_auto ? awj_on_color() : awj_off_color();
+        LOG("auto=%d", g_auto);
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    }
     volatile int* tflags[2] = { &g_t_sp, &g_t_inv };
 
     for (int i = 0; i < GM_BTN_COUNT; i++) {
+        if (i == 0 && !plan_flag(@"sp", YES)) continue;
+        if (i == 1 && !plan_flag(@"inv", YES)) continue;
         int idx = i;
         volatile int* flag = (i < 2) ? tflags[i] : NULL;
         UIButton* b = awj_btn([NSString stringWithUTF8String:kGmBtns[i].title], awj_off_color(), ^{});
         b.backgroundColor = (flag && *flag) ? awj_on_color() : awj_off_color();
         place(b);
-        if (i == GM_BTN_COUNT - 1) {
-            UIButton* hint = [UIButton buttonWithType:UIButtonTypeSystem];
-            hint.userInteractionEnabled = NO;
-            hint.backgroundColor = awj_off_color();
-            [hint setTitle:@"音量上打开 / 音量下隐藏" forState:UIControlStateNormal];
-            [hint setTitleColor:[UIColor colorWithWhite:0.7 alpha:1] forState:UIControlStateNormal];
-            hint.layer.cornerRadius = 8;
-            place(hint);
-            hint.titleLabel.font = [UIFont systemFontOfSize:9.5];
-            hint.titleLabel.adjustsFontSizeToFitWidth = YES;
-            hint.titleLabel.minimumScaleFactor = 0.5;
-            hint.titleLabel.numberOfLines = 2;
-            hint.titleLabel.textAlignment = NSTextAlignmentCenter;
-        }
 
         if (flag) {
             [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
@@ -1156,10 +1344,87 @@ static void awj_toggle_panel(void) {
         }
     }
 
+    if (plan_flag(@"loki", YES)) {
+    UIButton* lokiBtn = awj_btn(@"召唤洛姬", awj_off_color(), ^{
+        ensure_resolved();
+        LOG("tap: loki");
+        run_on_main(^{ do_summon_hero("洛姬 4"); });
+    });
+    lokiBtn.backgroundColor = awj_off_color();
+    place(lokiBtn);
+    [lokiBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ awj_flash(lokiBtn); });
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    }
+    if (plan_flag(@"thor", YES)) {
+    UIButton* thorBtn = awj_btn(@"召唤雷神", awj_off_color(), ^{
+        ensure_resolved();
+        LOG("tap: thor");
+        run_on_main(^{ do_summon_hero("雷神 4"); });
+    });
+    thorBtn.backgroundColor = awj_off_color();
+    place(thorBtn);
+    [thorBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ awj_flash(thorBtn); });
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    }
+    if (plan_flag(@"grid", YES)) {
+    UIButton* gridBtn = awj_btn(@"扩建城墙", awj_off_color(), ^{
+        ensure_resolved();
+        LOG("tap: grid");
+        run_on_main(^{ do_unlock_grid(); });
+    });
+    gridBtn.backgroundColor = awj_off_color();
+    place(gridBtn);
+    [gridBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ awj_flash(gridBtn); });
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    }
+    if (plan_flag(@"attr", YES)) {
+    UIButton* attrBtn = awj_btn(@"应用属性", awj_off_color(), ^{
+        ensure_resolved();
+        LOG("tap: apply all attrs");
+        NSArray* names = @[@"暴击", @"爆伤", @"伤害加成", @"最终攻击力千分比", @"物理攻击", @"攻速"];
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        int idx = 0;
+        for (NSString* n in names) {
+            float v = [d floatForKey:[NSString stringWithFormat:@"awj_attr_%@", n]];
+            int iv = (int)(roundf(v)) * 1000;
+            if (iv <= 0) continue;
+            NSString* c = [NSString stringWithFormat:@"修改英雄属性 %@ %d", n, iv];
+            LOG("cmd attr %@ %d", n, iv);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(idx * 0.15 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ exec_cmd([c UTF8String]); });
+            idx++;
+        }
+        LOG("attrs queued: %d", idx);
+    });
+    attrBtn.backgroundColor = awj_off_color();
+    place(attrBtn);
+    [attrBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ awj_flash(attrBtn); });
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    }
     // ---- 命令输入行 ----
-    CGFloat extraY = 6 + gridH + 16;
+    CGFloat extraY = 6 + gridH + 2;
 
     // 全局加速滑条（Unity Time.timeScale，1-20x）
+    if (plan_flag(@"speed", YES)) {
+    UIView* spdBox = [[UIView alloc] initWithFrame:CGRectMake(6, extraY + 2, w - 12, 38)];
+    spdBox.backgroundColor = [UIColor colorWithRed:0.08 green:0.13 blue:0.21 alpha:0.9];
+    spdBox.layer.cornerRadius = 8;
+    spdBox.layer.borderWidth = 1;
+    spdBox.layer.borderColor = [UIColor colorWithRed:0.24 green:0.35 blue:0.52 alpha:1].CGColor;
+    [sv addSubview:spdBox];
+
     UILabel* spdLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, extraY + 8, 150, 24)];
     spdLabel.text = @"加速（主线推荐3倍）: 1x";
     spdLabel.textColor = [UIColor colorWithWhite:0.9 alpha:1];
@@ -1169,10 +1434,14 @@ static void awj_toggle_panel(void) {
     [sv addSubview:spdLabel];
 
     UISlider* spdSlider = [[UISlider alloc] initWithFrame:CGRectMake(166, extraY + 11, w - 176, 18)];
+    double spdMax = plan_num(@"limits", @"speed_max", 10.0);
+    if (spdMax < 1) spdMax = 1;
+    if (spdMax > 20) spdMax = 20;
     spdSlider.minimumValue = 1.0f;
-    spdSlider.maximumValue = 10.0f;
+    spdSlider.maximumValue = (float)spdMax;
     float savedSpd = [[NSUserDefaults standardUserDefaults] floatForKey:@"awj_tspeed"];
-    if (savedSpd < 1.0f || savedSpd > 10.0f) savedSpd = 1.0f;
+    if (savedSpd < 1.0f) savedSpd = (float)plan_num(@"defaults", @"speed", 1.0);
+    if (savedSpd > spdMax) savedSpd = (float)spdMax;
     spdSlider.value = roundf(savedSpd);
     spdLabel.text = [NSString stringWithFormat:@"加速（主线推荐3倍）: %.0fx", spdSlider.value];
     spdSlider.minimumTrackTintColor = [UIColor colorWithRed:0.15 green:0.6 blue:0.5 alpha:1];
@@ -1181,7 +1450,7 @@ static void awj_toggle_panel(void) {
     [spdSlider addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
         float v = roundf(spdSlider.value);
         if (v < 1) v = 1;
-        if (v > 10) v = 10;
+        if (v > spdMax) v = (float)spdMax;
         spdSlider.value = v;
         spdLabel.text = [NSString stringWithFormat:@"加速（主线推荐3倍）: %.0fx", v];
         [[NSUserDefaults standardUserDefaults] setFloat:v forKey:@"awj_tspeed"];
@@ -1189,13 +1458,22 @@ static void awj_toggle_panel(void) {
         run_on_main(^{ do_set_speed(v); });   // 战斗加速（1-20x）
     }] forControlEvents:UIControlEventValueChanged];
     [sv addSubview:spdSlider];
+    }
 
     NSArray* attrs = @[@"暴击", @"爆伤", @"伤害加成", @"最终攻击力千分比",
                        @"物理攻击", @"攻速"];
 
+    if (plan_flag(@"attrs", YES)) {
     for (int a = 0; a < (int)attrs.count; a++) {
         NSString* name = attrs[a];
         CGFloat ry = extraY + rowH + 6 + a * attrRowH;
+
+        UIView* attrBox = [[UIView alloc] initWithFrame:CGRectMake(6, ry + 1, w - 12, 42)];
+        attrBox.backgroundColor = [UIColor colorWithRed:0.08 green:0.13 blue:0.21 alpha:0.9];
+        attrBox.layer.cornerRadius = 8;
+        attrBox.layer.borderWidth = 1;
+        attrBox.layer.borderColor = [UIColor colorWithRed:0.24 green:0.35 blue:0.52 alpha:1].CGColor;
+        [sv addSubview:attrBox];
 
         UILabel* nameLab = [[UILabel alloc] initWithFrame:CGRectMake(10, ry + 2, 170, 18)];
         nameLab.text = name;
@@ -1214,7 +1492,7 @@ static void awj_toggle_panel(void) {
 
         UISlider* sl = [[UISlider alloc] initWithFrame:CGRectMake(10, ry + 22, w - 20, 18)];
         sl.minimumValue = 0;
-        sl.maximumValue = 1000;
+        sl.maximumValue = (float)plan_num(@"limits", @"attr_max", 1000.0);
         sl.minimumTrackTintColor = [UIColor colorWithRed:0.15 green:0.6 blue:0.5 alpha:1];
         [sl setThumbImage:awj_thumb() forState:UIControlStateNormal];
         [sl setThumbImage:awj_thumb() forState:UIControlStateHighlighted];
@@ -1246,8 +1524,17 @@ static void awj_toggle_panel(void) {
         [sv addSubview:sl];
     }
 
+    }
+    if (plan_flag(@"hp", YES)) {
     // 怪物血量滑条（放到最下面）
     CGFloat hy = extraY + rowH + attrH + 12;
+    UIView* hpBox = [[UIView alloc] initWithFrame:CGRectMake(6, hy + 1, w - 12, 42)];
+    hpBox.backgroundColor = [UIColor colorWithRed:0.08 green:0.13 blue:0.21 alpha:0.9];
+    hpBox.layer.cornerRadius = 8;
+    hpBox.layer.borderWidth = 1;
+    hpBox.layer.borderColor = [UIColor colorWithRed:0.24 green:0.35 blue:0.52 alpha:1].CGColor;
+    [sv addSubview:hpBox];
+
     UILabel* hpLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, hy + 2, 200, 18)];
     hpLabel.text = @"怪物血量: 100%";
     hpLabel.textColor = [UIColor colorWithWhite:0.9 alpha:1];
@@ -1257,9 +1544,12 @@ static void awj_toggle_panel(void) {
     [sv addSubview:hpLabel];
 
     UISlider* hpSlider = [[UISlider alloc] initWithFrame:CGRectMake(10, hy + 22, w - 20, 18)];
-    hpSlider.minimumValue = 1;
+    double hpMin = plan_num(@"limits", @"hp_min", 1.0);
+    if (hpMin < 1) hpMin = 1;
+    if (hpMin > 100) hpMin = 100;
+    hpSlider.minimumValue = (float)hpMin;
     hpSlider.maximumValue = 100;
-    hpSlider.value = 100;
+    hpSlider.value = (float)plan_num(@"defaults", @"hp", 100.0);
     hpSlider.minimumTrackTintColor = [UIColor colorWithRed:0.75 green:0.45 blue:0.15 alpha:1];
     [hpSlider setThumbImage:awj_thumb() forState:UIControlStateNormal];
     [hpSlider setThumbImage:awj_thumb() forState:UIControlStateHighlighted];
@@ -1276,15 +1566,132 @@ static void awj_toggle_panel(void) {
     }] forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
     [sv addSubview:hpSlider];
 
+    }
+    if (plan_flag(@"petcd", YES)) {
+    {
+        NSUserDefaults* cdd = [NSUserDefaults standardUserDefaults];
+        if (![cdd objectForKey:@"cd_min"]) cdMinCfg = (int)plan_num(@"defaults", @"cd_min", cdMinCfg);
+        if (![cdd objectForKey:@"cd_sec"]) cdSecCfg = (int)plan_num(@"defaults", @"cd_sec", cdSecCfg);
+    }
+    // ---- 宠物倒计时行：分/秒 + 自动 + 开始 ----
+    CGFloat cdY = hy + 46;
+    UIView* cdBox = [[UIView alloc] initWithFrame:CGRectMake(6, cdY, w - 12, 42)];
+    cdBox.backgroundColor = [UIColor colorWithRed:0.08 green:0.13 blue:0.21 alpha:0.9];
+    cdBox.layer.cornerRadius = 8;
+    cdBox.layer.borderWidth = 1;
+    cdBox.layer.borderColor = [UIColor colorWithRed:0.24 green:0.35 blue:0.52 alpha:1].CGColor;
+    [sv addSubview:cdBox];
+    UILabel* cdMinLab = [[UILabel alloc] initWithFrame:CGRectMake(10, cdY + 6, 50, 30)];
+    cdMinLab.text = [NSString stringWithFormat:@"%02d分", cdMinCfg];
+    cdMinLab.textColor = UIColor.whiteColor;
+    cdMinLab.font = [UIFont boldSystemFontOfSize:13];
+    cdMinLab.textAlignment = NSTextAlignmentCenter;
+    cdMinLab.backgroundColor = [UIColor colorWithRed:0.13 green:0.21 blue:0.33 alpha:1];
+    cdMinLab.layer.cornerRadius = 6;
+    cdMinLab.layer.masksToBounds = YES;
+    cdMinLab.layer.borderWidth = 1;
+    cdMinLab.layer.borderColor = [UIColor colorWithRed:0.43 green:0.56 blue:0.75 alpha:1].CGColor;
+    cdMinLab.userInteractionEnabled = YES;
+    [sv addSubview:cdMinLab];
+
+    UILabel* cdSecLab = [[UILabel alloc] initWithFrame:CGRectMake(64, cdY + 6, 50, 30)];
+    cdSecLab.text = [NSString stringWithFormat:@"%02d秒", cdSecCfg];
+    cdSecLab.textColor = UIColor.whiteColor;
+    cdSecLab.font = [UIFont boldSystemFontOfSize:13];
+    cdSecLab.textAlignment = NSTextAlignmentCenter;
+    cdSecLab.backgroundColor = [UIColor colorWithRed:0.13 green:0.21 blue:0.33 alpha:1];
+    cdSecLab.layer.cornerRadius = 6;
+    cdSecLab.layer.masksToBounds = YES;
+    cdSecLab.layer.borderWidth = 1;
+    cdSecLab.layer.borderColor = [UIColor colorWithRed:0.43 green:0.56 blue:0.75 alpha:1].CGColor;
+    cdSecLab.userInteractionEnabled = YES;
+    [sv addSubview:cdSecLab];
+
+    UILabel* cdVert = [[UILabel alloc] initWithFrame:CGRectMake(118, cdY + 12, 46, 18)];
+    cdVert.text = @"宠物专用";
+    cdVert.numberOfLines = 1;
+    cdVert.textColor = UIColor.whiteColor;
+    cdVert.font = [UIFont systemFontOfSize:10];
+    cdVert.adjustsFontSizeToFitWidth = YES;
+    cdVert.minimumScaleFactor = 0.7;
+    cdVert.textAlignment = NSTextAlignmentCenter;
+    [sv addSubview:cdVert];
+
+    UIButton* cdAutoBtn = awj_btn(cdAuto ? @"自动开" : @"自动",
+                                  cdAuto ? awj_on_color() : awj_off_color(), ^{});
+    cdAutoBtn.frame = CGRectMake(w - 132, cdY + 6, 58, 30);
+    cdAutoBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [sv addSubview:cdAutoBtn];
+    [cdAutoBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+        cdAuto = cdAuto ? 0 : 1;
+        cdAutoBtn.backgroundColor = cdAuto ? awj_on_color() : awj_off_color();
+        [cdAutoBtn setTitle:(cdAuto ? @"自动开" : @"自动") forState:UIControlStateNormal];
+        LOG("cd auto=%d", cdAuto);
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton* cdStartBtn = awj_btn(@"开始", awj_off_color(), ^{});
+    cdStartBtn.frame = CGRectMake(w - 68, cdY + 6, 58, 30);   // 右边距与左侧「分」一致
+    cdStartBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [sv addSubview:cdStartBtn];
+    {
+        cdBtnLab2 = [[UILabel alloc] initWithFrame:cdStartBtn.bounds];
+        cdBtnLab2.text = @"开始";
+        cdBtnLab2.textColor = UIColor.whiteColor;
+        cdBtnLab2.font = [UIFont boldSystemFontOfSize:13];
+        cdBtnLab2.textAlignment = NSTextAlignmentCenter;
+        cdBtnLab2.userInteractionEnabled = NO;
+        [cdStartBtn addSubview:cdBtnLab2];
+        [cdStartBtn setTitle:@"" forState:UIControlStateNormal];
+    }
+    [cdStartBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+        if (cdRunning) {                     // 运行中再点 = 取消
+            cdRunning = 0;
+            cd_update_label();
+            LOG("cd cancelled");
+            return;
+        }
+        [[NSUserDefaults standardUserDefaults] setInteger:cdMinCfg forKey:@"cd_min"];
+        [[NSUserDefaults standardUserDefaults] setInteger:cdSecCfg forKey:@"cd_sec"];
+        cdRemain = cdMinCfg * 60 + cdSecCfg;
+    if (cdRemain > cd_cap()) cdRemain = cd_cap();
+        cdRunning = 1;
+        cd_update_label();
+        LOG("cd start %d", cdRemain);
+    }] forControlEvents:UIControlEventTouchUpInside];
+
+    // 点分/秒数字调整（分 +1，秒 +5）
+    g_cdMinLab = cdMinLab;
+    g_cdSecLab = cdSecLab;
+    if (!g_cd_tapper) g_cd_tapper = [AWJCdTap new];
+    [cdMinLab addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:g_cd_tapper
+                                                                        action:@selector(tapMin)]];
+    [cdSecLab addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:g_cd_tapper
+                                                                        action:@selector(tapSec)]];
+    // 上下滑动调整；按住分/秒框时优先给它，不被面板滚动抢走
+    UIPanGestureRecognizer* panMin = [[UIPanGestureRecognizer alloc] initWithTarget:g_cd_tapper
+                                                                            action:@selector(panMin:)];
+    UIPanGestureRecognizer* panSec = [[UIPanGestureRecognizer alloc] initWithTarget:g_cd_tapper
+                                                                            action:@selector(panSec:)];
+    [cdMinLab addGestureRecognizer:panMin];
+    [cdSecLab addGestureRecognizer:panSec];
+    [sv.panGestureRecognizer requireGestureRecognizerToFail:panMin];
+    [sv.panGestureRecognizer requireGestureRecognizerToFail:panSec];
+    cd_update_label();
+
+
     // ---- 卡密区域（预留） ----
+    }
     UIView* footer = [[UIView alloc] initWithFrame:CGRectMake(0, hgt - footerH, w, footerH)];
     footer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.22];
     [p addSubview:footer];
 
     UIButton* licBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    licBtn.frame = CGRectMake(10, 8, w - 92, 20);
+    licBtn.frame = CGRectMake(8, 8, w - 162, 20);   // 留出中间提示 + 右侧解绑的空间
     licBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    licBtn.titleLabel.font = [UIFont systemFontOfSize:11];
+    licBtn.titleLabel.font = [UIFont systemFontOfSize:9];
+    licBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    licBtn.titleLabel.minimumScaleFactor = 0.7;
+    licBtn.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [licBtn setTitleColor:[UIColor colorWithWhite:0.85 alpha:1] forState:UIControlStateNormal];
     if (g_lic_ok) {
         [licBtn setTitle:[NSString stringWithFormat:@"卡密到期: %@", g_lic_exp ?: @""]
@@ -1306,6 +1713,17 @@ static void awj_toggle_panel(void) {
             }
         });
     }] forControlEvents:UIControlEventTouchUpInside];
+
+    // 中间提示：字号很小，只在剩余空间显示，不挤压卡密到期时间
+    UILabel* keyHint = [[UILabel alloc] initWithFrame:CGRectMake(w - 152, 10, 62, 16)];
+    keyHint.text = @"音量键隐藏面板";
+    keyHint.textColor = UIColor.whiteColor;   // 与解绑按钮文字同色
+    keyHint.font = [UIFont systemFontOfSize:7];
+    keyHint.textAlignment = NSTextAlignmentCenter;
+    keyHint.adjustsFontSizeToFitWidth = YES;
+    keyHint.minimumScaleFactor = 0.7;
+    keyHint.lineBreakMode = NSLineBreakByTruncatingTail;
+    [footer addSubview:keyHint];
 
     NSString* unbindTitle = g_unbind_left >= 0
         ? [NSString stringWithFormat:@"解绑(%d)", g_unbind_left]
@@ -1341,6 +1759,16 @@ static void awj_toggle_panel(void) {
 
     [g_awj_host addSubview:p];
     g_awj_panel = p;
+
+    // 面板外点击 → 关闭（手势判位置，不加透明遮罩）
+    if (!g_tap_delegate) g_tap_delegate = [AWJOutsideTap new];
+    if (!g_awj_tap_out) {
+        g_awj_tap_out = [[UITapGestureRecognizer alloc] initWithTarget:g_tap_delegate
+                                                               action:@selector(handleTap:)];
+        g_awj_tap_out.cancelsTouchesInView = NO;
+        g_awj_tap_out.delegate = g_tap_delegate;
+        [g_awj_host addGestureRecognizer:g_awj_tap_out];
+    }
 }
 
 static void awj_build_ui(void) {
@@ -1404,6 +1832,17 @@ static void awj_init(void) {
     float spd0 = [[NSUserDefaults standardUserDefaults] floatForKey:@"awj_tspeed"];
     if (spd0 >= 1.0f && spd0 <= 10.0f) g_spd_saved = spd0;
     awj_watch_volume();
+    {
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        int m = (int)[d integerForKey:@"cd_min"];
+        int s = (int)[d integerForKey:@"cd_sec"];
+        cdMinCfg = (m >= 0 && m <= 9) ? m : 3;
+        cdSecCfg = (s >= 0 && s <= 59) ? s : 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer* t){ cd_tick(); }];
+            LOG("countdown timer started (%02d:%02d)", cdMinCfg, cdSecCfg);
+        });
+    }
     lic_check();
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         usleep(12 * 1000000);
@@ -1413,10 +1852,9 @@ static void awj_init(void) {
         }
     });
     pthread_t t;
-    pthread_create(&t, NULL, udp_thread, NULL);
     pthread_create(&t, NULL, auto_thread, NULL);
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        usleep(15 * 1000000);   // 等游戏加载完再建窗口，避免挡住启动阶段触摸
+        usleep(10 * 1000000);   // 启动后 10 秒出球（对齐安卓）
         for (int i = 0; i < 600 && !g_awj_ball; i++) {
             dispatch_async(dispatch_get_main_queue(), ^{ awj_build_ui(); });
             usleep(500000);
