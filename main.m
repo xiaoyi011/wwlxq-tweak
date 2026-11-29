@@ -667,7 +667,7 @@ static void lic_heartbeat(void) {
                     g_t_inv = 0;
                     UIViewController* vc = g_awj_host.rootViewController;
                     if (!vc) return;
-                    lic_activate_dialog2(vc, g_lock_msg, nil, ^(BOOL ok, NSString* m){ });
+                    LOG("license expired, wait user tap ball");
                 });
             }
         }
@@ -779,7 +779,7 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         }
         if (done) g_lic_done = done;
 
-        CGFloat w = 300, h = 226;
+        CGFloat w = 300, h = 202;
         CGFloat sw = g_awj_host.bounds.size.width;
         CGFloat sh = g_awj_host.bounds.size.height;
         UIView* d = [[UIView alloc] initWithFrame:CGRectMake((sw - w) / 2, (sh - h) / 2, w, h)];
