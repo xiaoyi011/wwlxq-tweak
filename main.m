@@ -857,6 +857,16 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
             forControlEvents:UIControlEventTouchUpInside];
         [d addSubview:okBtn];
 
+        // 按压缩放/高亮
+        UIColor* normalBlue = [UIColor colorWithRed:31/255.0 green:58/255.0 blue:95/255.0 alpha:1];
+        UIColor* pressBlue  = [UIColor colorWithRed:53/255.0 green:97/255.0 blue:154/255.0 alpha:1];
+        for (UIButton* b in @[closeBtn, okBtn]) {
+            [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){ b.backgroundColor = pressBlue; }]
+                forControlEvents:UIControlEventTouchDown];
+            [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){ b.backgroundColor = normalBlue; }]
+                forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+        }
+
         [g_awj_host addSubview:d];
         g_lic_dlg = d;
         g_lic_tf = tf;
