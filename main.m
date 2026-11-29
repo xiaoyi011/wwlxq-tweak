@@ -1525,9 +1525,9 @@ static void awj_toggle_panel(void) {
     }
 
     }
+    CGFloat hy = extraY + rowH + attrH + 12;
     if (plan_flag(@"hp", YES)) {
     // 怪物血量滑条（放到最下面）
-    CGFloat hy = extraY + rowH + attrH + 12;
     UIView* hpBox = [[UIView alloc] initWithFrame:CGRectMake(6, hy + 1, w - 12, 42)];
     hpBox.backgroundColor = [UIColor colorWithRed:0.08 green:0.13 blue:0.21 alpha:0.9];
     hpBox.layer.cornerRadius = 8;
