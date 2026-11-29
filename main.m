@@ -802,14 +802,14 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         [d addSubview:title];
 
         UITextField* tf = [[UITextField alloc] initWithFrame:CGRectMake(16, 46, w - 32, 38)];
-        tf.backgroundColor = [UIColor colorWithWhite:0.10 alpha:1];
+        tf.backgroundColor = [UIColor colorWithRed:13/255.0 green:23/255.0 blue:41/255.0 alpha:1];
         tf.textColor = UIColor.whiteColor;
         tf.tintColor = [UIColor colorWithRed:0.2 green:0.7 blue:0.6 alpha:1];
         tf.layer.cornerRadius = 8;
         tf.layer.borderWidth = 1;
-        tf.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.15].CGColor;
+        tf.layer.borderColor = [UIColor colorWithRed:31/255.0 green:58/255.0 blue:95/255.0 alpha:1].CGColor;
         tf.font = [UIFont systemFontOfSize:14];
-        tf.placeholder = @"卡密";
+        tf.placeholder = @"请输入卡密";
         tf.text = prefill ?: @"";
         tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -828,12 +828,12 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         qq.text = @"QQ群：996078023";
         qq.textAlignment = NSTextAlignmentCenter;
         qq.textColor = UIColor.whiteColor;
-        qq.font = [UIFont boldSystemFontOfSize:11];
+        qq.font = [UIFont boldSystemFontOfSize:15];
         [d addSubview:qq];
 
         UIButton* closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         closeBtn.frame = CGRectMake(16, 150, 126, 40);
-        closeBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+        closeBtn.backgroundColor = [UIColor colorWithRed:31/255.0 green:58/255.0 blue:95/255.0 alpha:1];
         [closeBtn setTitle:@"关闭" forState:UIControlStateNormal];
         [closeBtn setTitleColor:[UIColor colorWithWhite:0.85 alpha:1] forState:UIControlStateNormal];
         closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
@@ -848,7 +848,7 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
 
         UIButton* okBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         okBtn.frame = CGRectMake(158, 150, 126, 40);
-        okBtn.backgroundColor = [UIColor colorWithRed:31/255.0 green:174/255.0 blue:140/255.0 alpha:1];
+        okBtn.backgroundColor = [UIColor colorWithRed:31/255.0 green:58/255.0 blue:95/255.0 alpha:1];
         [okBtn setTitle:@"激活" forState:UIControlStateNormal];
         [okBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         okBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
