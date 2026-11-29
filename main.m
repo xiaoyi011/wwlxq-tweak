@@ -788,7 +788,7 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         CGFloat w = 300, h = 226;
         CGFloat sw = g_awj_host.bounds.size.width;
         CGFloat sh = g_awj_host.bounds.size.height;
-        UIView* d = [[UIView alloc] initWithFrame:CGRectMake((sw - w) / 2, sh * 0.16f, w, h)];
+        UIView* d = [[UIView alloc] initWithFrame:CGRectMake((sw - w) / 2, (sh - h) / 2, w, h)];
         d.backgroundColor = [UIColor colorWithRed:22/255.0 green:35/255.0 blue:58/255.0 alpha:0.98];
         d.layer.cornerRadius = 14;
         d.layer.borderWidth = 1;
