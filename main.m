@@ -966,6 +966,19 @@ static void do_set_timescale(float v) {
     LOG("timescale %.1f exc=%d", r, exc != NULL);
 }
 
+static void run_plan_cmd(NSString* cmd, NSString* arg) {
+    if (!cmd.length) return;
+    ensure_resolved();
+    if ([cmd isEqualToString:@"win"])        run_on_main(^{ do_win(); });
+    else if ([cmd isEqualToString:@"clear"]) run_on_main(^{ do_clear(); });
+    else if ([cmd isEqualToString:@"sp"])    run_on_main(^{ gm_call(0); });
+    else if ([cmd isEqualToString:@"inv"])   run_on_main(^{ gm_call(1); });
+    else if ([cmd isEqualToString:@"grid"])  run_on_main(^{ do_unlock_grid(); });
+    else if ([cmd isEqualToString:@"summon"]) { NSString* s = arg ?: @""; run_on_main(^{ do_summon_hero([s UTF8String]); }); }
+    else if ([cmd isEqualToString:@"speed"]) { float v = arg ? [arg floatValue] : 1.0f; run_on_main(^{ do_set_speed(v); }); }
+    else if ([cmd isEqualToString:@"exec"])  { NSString* s = arg ?: @""; run_on_main(^{ exec_cmd([s UTF8String]); }); }
+    else LOG("plan cmd unknown: %s", cmd.UTF8String);
+}
 static void do_set_speed(float rate) {
     if (rate <= 0) rate = 1;
     if (!g_ls_field || !g_m_set_speed) { LOG("speed: missing api"); return; }
@@ -1216,6 +1229,9 @@ static void awj_toggle_panel(void) {
     if (plan_flag(@"thor", YES)) gridItems++;
     if (plan_flag(@"grid", YES)) gridItems++;
     if (plan_flag(@"attr", YES)) gridItems++;
+    NSArray* pcmds = plan_group(@"cmds");
+    if (![pcmds isKindOfClass:[NSArray class]]) pcmds = @[];
+    gridItems += (int)pcmds.count;
     if (gridItems < 1) gridItems = 1;
     int gridRows = (gridItems + 1) / 2;
     CGFloat footerH = 36;
@@ -1417,6 +1433,25 @@ static void awj_toggle_panel(void) {
     }] forControlEvents:UIControlEventTouchUpInside];
 
     }
+    for (NSDictionary* cd in pcmds) {
+        if (![cd isKindOfClass:[NSDictionary class]]) continue;
+        NSString* lbl = cd[@"label"];
+        NSString* cmd = cd[@"cmd"];
+        NSString* arg = cd[@"arg"];
+        if (![lbl isKindOfClass:[NSString class]] || !lbl.length) lbl = cmd ?: @"功能";
+        UIButton* b = awj_btn(lbl, awj_off_color(), ^{});
+        b.backgroundColor = awj_off_color();
+        place(b);
+        [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+            LOG("plan cmd tap: %s", cmd.UTF8String);
+            run_plan_cmd([cmd isKindOfClass:[NSString class]] ? cmd : @"", [arg isKindOfClass:[NSString class]] ? arg : nil);
+        }] forControlEvents:UIControlEventTouchUpInside];
+        [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ awj_flash(b); });
+        }] forControlEvents:UIControlEventTouchUpInside];
+    }
+
     // ---- 命令输入行 ----
     CGFloat extraY = 6 + gridH + 2;
 
