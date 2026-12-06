@@ -34,34 +34,6 @@ static volatile float g_spd_saved = 0;  // 记忆的加速倍率（>1 自动应�
 static volatile int g_t_sp  = 0;   // 无限银币/SP（持续，按钮 0）
 static volatile int g_t_inv = 0;   // 无敌（持续，按钮 1）
 
-// ---- 服务端下发的面板配置（plan） ----
-static NSDictionary* g_plan = nil;
-static NSDictionary* plan_group(NSString* g) {
-    if (!g_plan) {
-        NSDictionary* saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"awj_plan"];
-        if ([saved isKindOfClass:[NSDictionary class]]) g_plan = saved;
-    }
-    id v = g_plan[g];
-    return [v isKindOfClass:[NSDictionary class]] ? v : @{};
-}
-static BOOL plan_flag(NSString* key, BOOL defv) {
-    id v = plan_group(@"btn")[key];
-    return [v isKindOfClass:[NSNumber class]] ? [v boolValue] : defv;
-}
-static double plan_num(NSString* grp, NSString* key, double defv) {
-    id v = plan_group(grp)[key];
-    return [v isKindOfClass:[NSNumber class]] ? [v doubleValue] : defv;
-}
-static NSString* plan_text(NSString* key, NSString* defv) {
-    id v = plan_group(@"text")[key];
-    return [v isKindOfClass:[NSString class]] ? v : defv;
-}
-static void plan_update(NSDictionary* p) {
-    if (![p isKindOfClass:[NSDictionary class]]) return;
-    g_plan = p;
-    [[NSUserDefaults standardUserDefaults] setObject:p forKey:@"awj_plan"];
-}
-
 #define TAG "[AWJ] "
 static FILE* g_log;
 static void log_file(void) {
@@ -530,7 +502,6 @@ static UIImage* awj_thumb(void) {
 static int g_lic_ok = 0;
 static NSString* g_lic_exp = nil;
 static NSString* g_lock_msg = nil;
-static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* prefill, void (^done)(BOOL, NSString*));
 static int g_lock_alerted = 0;
 static int g_unbind_left = -1;
 
@@ -548,17 +519,7 @@ static NSString* awj_device_id(void) {
 static NSString* awj_base_url(void) {
     static NSString* cached = nil;
     if (cached) return cached;
-    static volatile unsigned char enc[25] = {
-        50,21,28,31,76,113,74,93,70,111,76,80,68,89,109,85,84,90,110,86,80,73,72,89,87
-    };
-    static volatile unsigned char seed = 0x5A;
-    char buf[26];
-    for (int i = 0; i < 25; i++) {
-        unsigned char k = (unsigned char)(seed + (i * 7) % 31);
-        buf[i] = (char)(enc[i] ^ k);
-    }
-    buf[25] = 0;
-    cached = [NSString stringWithUTF8String:buf];
+    cached = @"https://license.xiaoyiaa.top:8443";
     return cached;
 }
 
@@ -641,7 +602,7 @@ static void lic_heartbeat(void) {
     snprintf(hb, sizeof(hb), "%016llx", (unsigned long long)awj_self_hash());
     NSString* hashStr = [NSString stringWithUTF8String:hb];
     lic_post(@"/api/heartbeat",
-             @{@"token": tok, @"device": awj_device_id(), @"ver": ver, @"hash": hashStr},
+             @{@"token": tok, @"device": awj_device_id(), @"ver": ver, @"hash": hashStr, @"product": @"wlxq"},
              ^(NSDictionary* r){
         if ([r[@"ok"] boolValue]) {
             if (r[@"expire"] && [r[@"expire"] longLongValue] > 0) awj_save_expire([r[@"expire"] longLongValue]);
@@ -667,7 +628,14 @@ static void lic_heartbeat(void) {
                     g_t_inv = 0;
                     UIViewController* vc = g_awj_host.rootViewController;
                     if (!vc) return;
-                    LOG("license expired, wait user tap ball");
+                    UIAlertController* ac = [UIAlertController alertControllerWithTitle:@"提示"
+                                                                               message:g_lock_msg
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+                    [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+                    [ac addAction:[UIAlertAction actionWithTitle:@"输入卡密" style:UIAlertActionStyleDefault handler:^(UIAlertAction* a){
+                        lic_activate_dialog(vc, ^(BOOL ok, NSString* m){ });
+                    }]];
+                    [vc presentViewController:ac animated:YES completion:nil];
                 });
             }
         }
@@ -681,7 +649,7 @@ static void lic_check(void) {
     // 1) 本地先判定：服务器挂了 / 无网络也能继续用
     g_lic_ok = awj_local_valid() ? 1 : 0;
     if (g_lic_ok) g_lic_exp = [d stringForKey:@"awj_license_expire"];
-    lic_post(@"/api/check", @{@"token": tok, @"device": awj_device_id()}, ^(NSDictionary* r){
+    lic_post(@"/api/check", @{@"token": tok, @"device": awj_device_id(), @"product": @"wlxq"}, ^(NSDictionary* r){
         NSString* msg = r[@"msg"];
         if ([msg isEqualToString:@"网络错误"]) {           // 网络失败：保持本地判定
             LOG("check net fail, keep local=%d", g_lic_ok);
@@ -693,7 +661,6 @@ static void lic_check(void) {
             g_lic_ok = (exp > 0 && (long long)awj_now() < exp) ? 1 : (exp == 0 ? 1 : 0);
             g_lic_exp = r[@"expire_text"] ?: g_lic_exp;
             if (r[@"unbind_left"]) g_unbind_left = [r[@"unbind_left"] intValue];
-            if (r[@"plan"]) plan_update(r[@"plan"]);
             [d setObject:g_lic_exp ?: @"" forKey:@"awj_license_expire"];
             if (!g_lic_ok) g_lock_msg = @"授权已到期，请续费";
         } else if ([r[@"lock"] boolValue]) {
@@ -743,7 +710,7 @@ static void lic_do_activate(void) {
     if (key.length == 0) { lic_set_error(@"请输入卡密"); return; }
     lic_set_error(nil);
     LOG("activate try");
-    lic_post(@"/api/activate", @{@"key": key, @"device": awj_device_id()}, ^(NSDictionary* r){
+    lic_post(@"/api/activate", @{@"key": key, @"device": awj_device_id(), @"product": @"wlxq"}, ^(NSDictionary* r){
         BOOL ok = [r[@"ok"] boolValue];
         if (ok) {
             NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
@@ -779,10 +746,10 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         }
         if (done) g_lic_done = done;
 
-        CGFloat w = 300, h = 202;
+        CGFloat w = 300, h = 226;
         CGFloat sw = g_awj_host.bounds.size.width;
         CGFloat sh = g_awj_host.bounds.size.height;
-        UIView* d = [[UIView alloc] initWithFrame:CGRectMake((sw - w) / 2, (sh - h) / 2, w, h)];
+        UIView* d = [[UIView alloc] initWithFrame:CGRectMake((sw - w) / 2, sh * 0.16f, w, h)];
         d.backgroundColor = [UIColor colorWithRed:22/255.0 green:35/255.0 blue:58/255.0 alpha:0.98];
         d.layer.cornerRadius = 14;
         d.layer.borderWidth = 1;
@@ -796,14 +763,14 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         [d addSubview:title];
 
         UITextField* tf = [[UITextField alloc] initWithFrame:CGRectMake(16, 46, w - 32, 38)];
-        tf.backgroundColor = [UIColor colorWithRed:13/255.0 green:23/255.0 blue:41/255.0 alpha:1];
+        tf.backgroundColor = [UIColor colorWithWhite:0.10 alpha:1];
         tf.textColor = UIColor.whiteColor;
         tf.tintColor = [UIColor colorWithRed:0.2 green:0.7 blue:0.6 alpha:1];
         tf.layer.cornerRadius = 8;
         tf.layer.borderWidth = 1;
-        tf.layer.borderColor = [UIColor colorWithRed:90/255.0 green:150/255.0 blue:220/255.0 alpha:0.5].CGColor;
+        tf.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.15].CGColor;
         tf.font = [UIFont systemFontOfSize:14];
-        tf.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"请输入卡密" attributes:@{NSForegroundColorAttributeName:[UIColor colorWithWhite:1 alpha:0.85]}];
+        tf.placeholder = @"卡密";
         tf.text = prefill ?: @"";
         tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -822,12 +789,12 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         qq.text = @"QQ群：996078023";
         qq.textAlignment = NSTextAlignmentCenter;
         qq.textColor = UIColor.whiteColor;
-        qq.font = [UIFont boldSystemFontOfSize:15];
+        qq.font = [UIFont boldSystemFontOfSize:11];
         [d addSubview:qq];
 
         UIButton* closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         closeBtn.frame = CGRectMake(16, 150, 126, 40);
-        closeBtn.backgroundColor = [UIColor colorWithRed:31/255.0 green:58/255.0 blue:95/255.0 alpha:1];
+        closeBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
         [closeBtn setTitle:@"关闭" forState:UIControlStateNormal];
         [closeBtn setTitleColor:[UIColor colorWithWhite:0.85 alpha:1] forState:UIControlStateNormal];
         closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
@@ -842,7 +809,7 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
 
         UIButton* okBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         okBtn.frame = CGRectMake(158, 150, 126, 40);
-        okBtn.backgroundColor = [UIColor colorWithRed:31/255.0 green:58/255.0 blue:95/255.0 alpha:1];
+        okBtn.backgroundColor = [UIColor colorWithRed:31/255.0 green:174/255.0 blue:140/255.0 alpha:1];
         [okBtn setTitle:@"激活" forState:UIControlStateNormal];
         [okBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         okBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
@@ -850,16 +817,6 @@ static void lic_activate_dialog2(UIViewController* vc, NSString* err, NSString* 
         [okBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){ lic_do_activate(); }]
             forControlEvents:UIControlEventTouchUpInside];
         [d addSubview:okBtn];
-
-        // 按压缩放/高亮
-        UIColor* normalBlue = [UIColor colorWithRed:31/255.0 green:58/255.0 blue:95/255.0 alpha:1];
-        UIColor* pressBlue  = [UIColor colorWithRed:53/255.0 green:97/255.0 blue:154/255.0 alpha:1];
-        for (UIButton* b in @[closeBtn, okBtn]) {
-            [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){ b.backgroundColor = pressBlue; }]
-                forControlEvents:UIControlEventTouchDown];
-            [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){ b.backgroundColor = normalBlue; }]
-                forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-        }
 
         [g_awj_host addSubview:d];
         g_lic_dlg = d;
@@ -966,19 +923,6 @@ static void do_set_timescale(float v) {
     LOG("timescale %.1f exc=%d", r, exc != NULL);
 }
 
-static void run_plan_cmd(NSString* cmd, NSString* arg) {
-    if (!cmd.length) return;
-    ensure_resolved();
-    if ([cmd isEqualToString:@"win"])        run_on_main(^{ do_win(); });
-    else if ([cmd isEqualToString:@"clear"]) run_on_main(^{ do_clear(); });
-    else if ([cmd isEqualToString:@"sp"])    run_on_main(^{ gm_call(0); });
-    else if ([cmd isEqualToString:@"inv"])   run_on_main(^{ gm_call(1); });
-    else if ([cmd isEqualToString:@"grid"])  run_on_main(^{ do_unlock_grid(); });
-    else if ([cmd isEqualToString:@"summon"]) { NSString* s = arg ?: @""; run_on_main(^{ do_summon_hero([s UTF8String]); }); }
-    else if ([cmd isEqualToString:@"speed"]) { float v = arg ? [arg floatValue] : 1.0f; run_on_main(^{ do_set_speed(v); }); }
-    else if ([cmd isEqualToString:@"exec"])  { NSString* s = arg ?: @""; run_on_main(^{ exec_cmd([s UTF8String]); }); }
-    else LOG("plan cmd unknown: %s", cmd.UTF8String);
-}
 static void do_set_speed(float rate) {
     if (rate <= 0) rate = 1;
     if (!g_ls_field || !g_m_set_speed) { LOG("speed: missing api"); return; }
@@ -1071,20 +1015,12 @@ static void cd_update_label(void) {
 static void cfg_poll(void) {
     static int n = 0;
     if ((n++ % 10) != 0) return;
-    lic_post(@"/api/cfg", @{@"device": awj_device_id()}, ^(NSDictionary* r){
+    lic_post(@"/api/cfg", @{@"device": awj_device_id(), @"product": @"wlxq"}, ^(NSDictionary* r){
         if ([r[@"petmode"] respondsToSelector:@selector(intValue)]) {
             int m = [r[@"petmode"] intValue];
             if (m >= 0 && m <= 99) g_pet_mode = m;
         }
     });
-}
-
-static int cd_cap(void) {
-    int m = (int)plan_num(@"limits", @"cd_min_max", 9);
-    int s = (int)plan_num(@"limits", @"cd_sec_max", 55);
-    if (m < 0) m = 0; if (m > 99) m = 99;
-    if (s < 0) s = 0; if (s > 59) s = 59;
-    return m * 60 + s;
 }
 
 static void cd_tick(void) {
@@ -1094,8 +1030,6 @@ static void cd_tick(void) {
         int pet = is_pet_battle();
         if (pet == 1 && cdLastPet == 0 && !cdRunning) {
             cdRemain = cdMinCfg * 60 + cdSecCfg;
-    if (cdRemain > cd_cap()) cdRemain = cd_cap();
-            if (cdRemain > cd_cap()) cdRemain = cd_cap();
             cdRunning = 1;
         }
         // 离开保卫宠物（回到大厅）→ 自动模式下的倒计时立即停掉
@@ -1220,19 +1154,7 @@ static void awj_toggle_panel(void) {
     }
 
     CGFloat w = 300;
-    int gridItems = 0;
-    if (plan_flag(@"win", YES))  gridItems++;
-    if (plan_flag(@"auto", YES)) gridItems++;
-    if (plan_flag(@"sp", YES))   gridItems++;
-    if (plan_flag(@"inv", YES))  gridItems++;
-    if (plan_flag(@"loki", YES)) gridItems++;
-    if (plan_flag(@"thor", YES)) gridItems++;
-    if (plan_flag(@"grid", YES)) gridItems++;
-    if (plan_flag(@"attr", YES)) gridItems++;
-    NSArray* pcmds = plan_group(@"cmds");
-    if (![pcmds isKindOfClass:[NSArray class]]) pcmds = @[];
-    gridItems += (int)pcmds.count;
-    if (gridItems < 1) gridItems = 1;
+    int gridItems = GM_BTN_COUNT + 6;   // 自动清场 / PVP判胜 / 雷神 / 洛姬 / 扩建城墙 / 增加属性 + GM 按钮
     int gridRows = (gridItems + 1) / 2;
     CGFloat footerH = 36;
     CGFloat gridH = (CGFloat)gridRows * 46.0f;
@@ -1260,7 +1182,6 @@ static void awj_toggle_panel(void) {
     }
     p.backgroundColor = [UIColor colorWithRed:14/255.0 green:27/255.0 blue:46/255.0 alpha:0.94];
     p.layer.cornerRadius = 14;
-    p.layer.masksToBounds = YES;
     p.layer.borderWidth = 1;
     p.layer.borderColor = [UIColor colorWithRed:90/255.0 green:150/255.0 blue:220/255.0 alpha:0.5].CGColor;
 
@@ -1269,7 +1190,7 @@ static void awj_toggle_panel(void) {
     awj_make_draggable(bar, p);
 
     UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(0, 6, w, 24)];
-    title.text = plan_text(@"title", @"小逸");
+    title.text = @"小逸";
     title.textAlignment = NSTextAlignmentCenter;
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:17];
@@ -1310,8 +1231,7 @@ static void awj_toggle_panel(void) {
         [sv addSubview:b];
     };
 
-    if (plan_flag(@"win", YES)) {
-    UIButton* winBtn = awj_btn(@"PVP直接判胜", awj_off_color(), ^{
+    UIButton* winBtn = awj_btn(@"PVP直接胜利", awj_off_color(), ^{
         ensure_resolved();
         LOG("tap: win");
         run_on_main(^{ do_win(); });
@@ -1323,8 +1243,6 @@ static void awj_toggle_panel(void) {
                        dispatch_get_main_queue(), ^{ awj_flash(winBtn); });
     }] forControlEvents:UIControlEventTouchUpInside];
 
-    }
-    if (plan_flag(@"auto", YES)) {
     UIButton* autoBtn = awj_btn(@"自动清场", awj_off_color(), ^{});
     autoBtn.backgroundColor = g_auto ? awj_on_color() : awj_off_color();
     place(autoBtn);
@@ -1334,12 +1252,9 @@ static void awj_toggle_panel(void) {
         LOG("auto=%d", g_auto);
     }] forControlEvents:UIControlEventTouchUpInside];
 
-    }
     volatile int* tflags[2] = { &g_t_sp, &g_t_inv };
 
     for (int i = 0; i < GM_BTN_COUNT; i++) {
-        if (i == 0 && !plan_flag(@"sp", YES)) continue;
-        if (i == 1 && !plan_flag(@"inv", YES)) continue;
         int idx = i;
         volatile int* flag = (i < 2) ? tflags[i] : NULL;
         UIButton* b = awj_btn([NSString stringWithUTF8String:kGmBtns[i].title], awj_off_color(), ^{});
@@ -1365,7 +1280,6 @@ static void awj_toggle_panel(void) {
         }
     }
 
-    if (plan_flag(@"loki", YES)) {
     UIButton* lokiBtn = awj_btn(@"召唤洛姬", awj_off_color(), ^{
         ensure_resolved();
         LOG("tap: loki");
@@ -1378,12 +1292,10 @@ static void awj_toggle_panel(void) {
                        dispatch_get_main_queue(), ^{ awj_flash(lokiBtn); });
     }] forControlEvents:UIControlEventTouchUpInside];
 
-    }
-    if (plan_flag(@"thor", YES)) {
-    UIButton* thorBtn = awj_btn(@"召唤雷神", awj_off_color(), ^{
+    UIButton* thorBtn = awj_btn(@"召唤白蛇", awj_off_color(), ^{
         ensure_resolved();
         LOG("tap: thor");
-        run_on_main(^{ do_summon_hero("雷神 4"); });
+        run_on_main(^{ do_summon_hero("白蛇 4"); });
     });
     thorBtn.backgroundColor = awj_off_color();
     place(thorBtn);
@@ -1392,9 +1304,7 @@ static void awj_toggle_panel(void) {
                        dispatch_get_main_queue(), ^{ awj_flash(thorBtn); });
     }] forControlEvents:UIControlEventTouchUpInside];
 
-    }
-    if (plan_flag(@"grid", YES)) {
-    UIButton* gridBtn = awj_btn(@"扩建城墙", awj_off_color(), ^{
+    UIButton* gridBtn = awj_btn(@"扩建一次", awj_off_color(), ^{
         ensure_resolved();
         LOG("tap: grid");
         run_on_main(^{ do_unlock_grid(); });
@@ -1406,8 +1316,6 @@ static void awj_toggle_panel(void) {
                        dispatch_get_main_queue(), ^{ awj_flash(gridBtn); });
     }] forControlEvents:UIControlEventTouchUpInside];
 
-    }
-    if (plan_flag(@"attr", YES)) {
     UIButton* attrBtn = awj_btn(@"应用属性", awj_off_color(), ^{
         ensure_resolved();
         LOG("tap: apply all attrs");
@@ -1433,31 +1341,10 @@ static void awj_toggle_panel(void) {
                        dispatch_get_main_queue(), ^{ awj_flash(attrBtn); });
     }] forControlEvents:UIControlEventTouchUpInside];
 
-    }
-    for (NSDictionary* cd in pcmds) {
-        if (![cd isKindOfClass:[NSDictionary class]]) continue;
-        NSString* lbl = cd[@"label"];
-        NSString* cmd = cd[@"cmd"];
-        NSString* arg = cd[@"arg"];
-        if (![lbl isKindOfClass:[NSString class]] || !lbl.length) lbl = cmd ?: @"功能";
-        UIButton* b = awj_btn(lbl, awj_off_color(), ^{});
-        b.backgroundColor = awj_off_color();
-        place(b);
-        [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
-            LOG("plan cmd tap: %s", cmd.UTF8String);
-            run_plan_cmd([cmd isKindOfClass:[NSString class]] ? cmd : @"", [arg isKindOfClass:[NSString class]] ? arg : nil);
-        }] forControlEvents:UIControlEventTouchUpInside];
-        [b addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ awj_flash(b); });
-        }] forControlEvents:UIControlEventTouchUpInside];
-    }
-
     // ---- 命令输入行 ----
     CGFloat extraY = 6 + gridH + 2;
 
     // 全局加速滑条（Unity Time.timeScale，1-20x）
-    if (plan_flag(@"speed", YES)) {
     UIView* spdBox = [[UIView alloc] initWithFrame:CGRectMake(6, extraY + 2, w - 12, 38)];
     spdBox.backgroundColor = [UIColor colorWithRed:0.08 green:0.13 blue:0.21 alpha:0.9];
     spdBox.layer.cornerRadius = 8;
@@ -1474,14 +1361,10 @@ static void awj_toggle_panel(void) {
     [sv addSubview:spdLabel];
 
     UISlider* spdSlider = [[UISlider alloc] initWithFrame:CGRectMake(166, extraY + 11, w - 176, 18)];
-    double spdMax = plan_num(@"limits", @"speed_max", 10.0);
-    if (spdMax < 1) spdMax = 1;
-    if (spdMax > 20) spdMax = 20;
     spdSlider.minimumValue = 1.0f;
-    spdSlider.maximumValue = (float)spdMax;
+    spdSlider.maximumValue = 10.0f;
     float savedSpd = [[NSUserDefaults standardUserDefaults] floatForKey:@"awj_tspeed"];
-    if (savedSpd < 1.0f) savedSpd = (float)plan_num(@"defaults", @"speed", 1.0);
-    if (savedSpd > spdMax) savedSpd = (float)spdMax;
+    if (savedSpd < 1.0f || savedSpd > 10.0f) savedSpd = 1.0f;
     spdSlider.value = roundf(savedSpd);
     spdLabel.text = [NSString stringWithFormat:@"加速（主线推荐3倍）: %.0fx", spdSlider.value];
     spdSlider.minimumTrackTintColor = [UIColor colorWithRed:0.15 green:0.6 blue:0.5 alpha:1];
@@ -1490,7 +1373,7 @@ static void awj_toggle_panel(void) {
     [spdSlider addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
         float v = roundf(spdSlider.value);
         if (v < 1) v = 1;
-        if (v > spdMax) v = (float)spdMax;
+        if (v > 10) v = 10;
         spdSlider.value = v;
         spdLabel.text = [NSString stringWithFormat:@"加速（主线推荐3倍）: %.0fx", v];
         [[NSUserDefaults standardUserDefaults] setFloat:v forKey:@"awj_tspeed"];
@@ -1498,12 +1381,11 @@ static void awj_toggle_panel(void) {
         run_on_main(^{ do_set_speed(v); });   // 战斗加速（1-20x）
     }] forControlEvents:UIControlEventValueChanged];
     [sv addSubview:spdSlider];
-    }
+
 
     NSArray* attrs = @[@"暴击", @"爆伤", @"伤害加成", @"最终攻击力千分比",
                        @"物理攻击", @"攻速"];
 
-    if (plan_flag(@"attrs", YES)) {
     for (int a = 0; a < (int)attrs.count; a++) {
         NSString* name = attrs[a];
         CGFloat ry = extraY + rowH + 6 + a * attrRowH;
@@ -1532,7 +1414,7 @@ static void awj_toggle_panel(void) {
 
         UISlider* sl = [[UISlider alloc] initWithFrame:CGRectMake(10, ry + 22, w - 20, 18)];
         sl.minimumValue = 0;
-        sl.maximumValue = (float)plan_num(@"limits", @"attr_max", 1000.0);
+        sl.maximumValue = 1000;
         sl.minimumTrackTintColor = [UIColor colorWithRed:0.15 green:0.6 blue:0.5 alpha:1];
         [sl setThumbImage:awj_thumb() forState:UIControlStateNormal];
         [sl setThumbImage:awj_thumb() forState:UIControlStateHighlighted];
@@ -1564,10 +1446,8 @@ static void awj_toggle_panel(void) {
         [sv addSubview:sl];
     }
 
-    }
-    CGFloat hy = extraY + rowH + attrH + 12;
-    if (plan_flag(@"hp", YES)) {
     // 怪物血量滑条（放到最下面）
+    CGFloat hy = extraY + rowH + attrH + 12;
     UIView* hpBox = [[UIView alloc] initWithFrame:CGRectMake(6, hy + 1, w - 12, 42)];
     hpBox.backgroundColor = [UIColor colorWithRed:0.08 green:0.13 blue:0.21 alpha:0.9];
     hpBox.layer.cornerRadius = 8;
@@ -1584,12 +1464,9 @@ static void awj_toggle_panel(void) {
     [sv addSubview:hpLabel];
 
     UISlider* hpSlider = [[UISlider alloc] initWithFrame:CGRectMake(10, hy + 22, w - 20, 18)];
-    double hpMin = plan_num(@"limits", @"hp_min", 1.0);
-    if (hpMin < 1) hpMin = 1;
-    if (hpMin > 100) hpMin = 100;
-    hpSlider.minimumValue = (float)hpMin;
+    hpSlider.minimumValue = 1;
     hpSlider.maximumValue = 100;
-    hpSlider.value = (float)plan_num(@"defaults", @"hp", 100.0);
+    hpSlider.value = 100;
     hpSlider.minimumTrackTintColor = [UIColor colorWithRed:0.75 green:0.45 blue:0.15 alpha:1];
     [hpSlider setThumbImage:awj_thumb() forState:UIControlStateNormal];
     [hpSlider setThumbImage:awj_thumb() forState:UIControlStateHighlighted];
@@ -1606,13 +1483,6 @@ static void awj_toggle_panel(void) {
     }] forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
     [sv addSubview:hpSlider];
 
-    }
-    if (plan_flag(@"petcd", YES)) {
-    {
-        NSUserDefaults* cdd = [NSUserDefaults standardUserDefaults];
-        if (![cdd objectForKey:@"cd_min"]) cdMinCfg = (int)plan_num(@"defaults", @"cd_min", cdMinCfg);
-        if (![cdd objectForKey:@"cd_sec"]) cdSecCfg = (int)plan_num(@"defaults", @"cd_sec", cdSecCfg);
-    }
     // ---- 宠物倒计时行：分/秒 + 自动 + 开始 ----
     CGFloat cdY = hy + 46;
     UIView* cdBox = [[UIView alloc] initWithFrame:CGRectMake(6, cdY, w - 12, 42)];
@@ -1693,7 +1563,6 @@ static void awj_toggle_panel(void) {
         [[NSUserDefaults standardUserDefaults] setInteger:cdMinCfg forKey:@"cd_min"];
         [[NSUserDefaults standardUserDefaults] setInteger:cdSecCfg forKey:@"cd_sec"];
         cdRemain = cdMinCfg * 60 + cdSecCfg;
-    if (cdRemain > cd_cap()) cdRemain = cd_cap();
         cdRunning = 1;
         cd_update_label();
         LOG("cd start %d", cdRemain);
@@ -1720,7 +1589,6 @@ static void awj_toggle_panel(void) {
 
 
     // ---- 卡密区域（预留） ----
-    }
     UIView* footer = [[UIView alloc] initWithFrame:CGRectMake(0, hgt - footerH, w, footerH)];
     footer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.22];
     [p addSubview:footer];
@@ -1778,7 +1646,7 @@ static void awj_toggle_panel(void) {
         NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
         NSString* tok = [d stringForKey:@"awj_license_key"];
         if (tok.length == 0) return;
-        lic_post(@"/api/unbind", @{@"token": tok}, ^(NSDictionary* r){
+        lic_post(@"/api/unbind", @{@"token": tok, @"product": @"wlxq"}, ^(NSDictionary* r){
             if ([r[@"ok"] boolValue]) {
                 [d removeObjectForKey:@"awj_license_key"];
                 [d removeObjectForKey:@"awj_license_expire"];
@@ -1837,8 +1705,22 @@ static void awj_build_ui(void) {
     [ball addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
         if (!g_lic_ok) {
             UIViewController* vc = g_awj_host.rootViewController;
-            lic_activate_dialog2(vc, g_lock_msg.length ? g_lock_msg : nil, nil, ^(BOOL ok, NSString* msg){
+            if (g_lock_msg.length > 0 && vc) {
+                UIAlertController* ac = [UIAlertController alertControllerWithTitle:@"提示"
+                                                                           message:g_lock_msg
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+                [ac addAction:[UIAlertAction actionWithTitle:@"输入卡密" style:UIAlertActionStyleDefault handler:^(UIAlertAction* a){
+                    lic_activate_dialog(vc, ^(BOOL ok, NSString* msg){
+                        if (ok) awj_toggle_panel();
+                    });
+                }]];
+                [vc presentViewController:ac animated:YES completion:nil];
+                return;
+            }
+            lic_activate_dialog(vc, ^(BOOL ok, NSString* msg){
                 if (ok) awj_toggle_panel();
+                else LOG("activation failed: %s", msg.UTF8String);
             });
             return;
         }
