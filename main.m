@@ -1,4 +1,4 @@
-// awj tweak: 清场 / 攻速 / 直接判胜，通过 UDP 端口 27043 控制
+// awj tweak: 小逸 GM 面板（原生 UIKit）
 // 编译: xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=13.0 \
 //         -dynamiclib -O2 -fblocks -o awj.dylib main.c
 #include <stdio.h>
@@ -16,7 +16,6 @@
 #include <mach-o/loader.h>
 #include <dispatch/dispatch.h>
 #import <UIKit/UIKit.h>
-#import <AVFoundation/AVFoundation.h>
 
 #ifndef RTLD_NOLOAD
 #define RTLD_NOLOAD 0x10
@@ -28,7 +27,6 @@ static void awj_build_ui(void);
 static void gm_call2(int idx, int quiet);
 static void lic_activate_dialog(UIViewController* vc, void (^done)(BOOL, NSString*));
 static void do_set_speed(float rate);
-static void do_set_timescale(float v);
 
 static volatile float g_spd_saved = 0;  // 记忆的加速倍率（>1 自动应用）
 static volatile int g_t_sp  = 0;   // 无限银币/SP（持续，按钮 0）
@@ -444,46 +442,6 @@ static int unity_loaded(void) {
         if (nm && strstr(nm, "UnityFramework")) return 1;
     }
     return 0;
-}
-
-@interface AWJVolWatcher : NSObject
-@end
-
-@implementation AWJVolWatcher
-- (void)observeValueForKeyPath:(NSString*)kp ofObject:(id)obj change:(NSDictionary*)ch context:(void*)ctx {
-    if (![kp isEqualToString:@"outputVolume"]) return;
-    float o = [ch[NSKeyValueChangeOldKey] floatValue];
-    float n = [ch[NSKeyValueChangeNewKey] floatValue];
-    if (n == o) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!g_awj_ball) return;
-        if (n > o) {
-            g_awj_ball.hidden = NO;
-            LOG("vol up -> show ball");
-        } else {
-            g_awj_ball.hidden = YES;
-            LOG("vol down -> hide ball");
-        }
-    });
-}
-@end
-
-static AWJVolWatcher* g_vol_watcher;
-
-static void awj_watch_volume(void) {
-    AVAudioSession* s = [AVAudioSession sharedInstance];
-    NSError* err = nil;
-    [s setCategory:AVAudioSessionCategoryAmbient withOptions:AVAudioSessionCategoryOptionMixWithOthers error:&err];
-    [s setActive:YES error:&err];
-    if (!g_vol_watcher) g_vol_watcher = [AWJVolWatcher new];
-    @try {
-        [s addObserver:g_vol_watcher
-            forKeyPath:@"outputVolume"
-               options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld
-               context:NULL];
-    } @catch (NSException* e) {
-        LOG("vol watch failed");
-    }
 }
 
 static UIImage* awj_thumb(void) {
@@ -910,17 +868,6 @@ static void exec_cmd(const char* cmd) {
     exc = NULL;
     x_runtime_invoke(g_m_exec_lua, v, NULL, &exc);
     LOG("cmd: %s exc=%d", cmd, exc != NULL);
-}
-
-static void do_set_timescale(float v) {
-    if (!g_m_set_timescale) { LOG("timescale: missing api"); return; }
-    if (v < 1.0f) v = 1.0f;
-    if (v > 20.0f) v = 20.0f;
-    float r = v;
-    void* params[1] = { &r };
-    void* exc = NULL;
-    x_runtime_invoke(g_m_set_timescale, NULL, params, &exc);
-    LOG("timescale %.1f exc=%d", r, exc != NULL);
 }
 
 static void do_set_speed(float rate) {
@@ -1739,7 +1686,6 @@ static void awj_init(void) {
     LOG("loaded pid=%d home=%s", getpid(), home ? home : "?");
     float spd0 = [[NSUserDefaults standardUserDefaults] floatForKey:@"awj_tspeed"];
     if (spd0 >= 1.0f && spd0 <= 10.0f) g_spd_saved = spd0;
-    awj_watch_volume();
     {
         NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
         int m = (int)[d integerForKey:@"cd_min"];
