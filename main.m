@@ -459,25 +459,31 @@ static void* awj_facade_of(void* cls) {
 static void push_start(void) {
     resolve_push_api();
     if (!g_mui_click) return;
-    void* fac = awj_facade_of(g_mui_facade_cls);
-    if (!fac) fac = awj_facade_of(g_mui_cls);
+    static int dbg = 0;
+    void* to = awj_type_of(g_mui_facade_cls);
+    if (dbg == 0) { LOG("push dbg: to=%p", to); dbg = 1; }
+    void* fac = NULL;
+    void* exc = NULL;
+    if (to && g_facade_get) {
+        void* p[1] = { to };
+        fac = x_runtime_invoke(g_facade_get, NULL, p, &exc);
+    }
+    if (dbg == 1) { LOG("push dbg: fac=%p exc=%p", fac, exc); dbg = 2; }
+    if (!fac) {
+        fac = awj_facade_of(g_mui_cls);
+        if (dbg == 2) { LOG("push dbg: fac2=%p", fac); dbg = 3; }
+    }
+    if (!fac || !g_facade_get_ctrl) return;
+    if (dbg == 3) { LOG("push dbg: call GetCtrl fac=%p", fac); dbg = 4; }
     void* ctrl = NULL;
-    void* exc2 = NULL;
-    if (fac && g_facade_get_ctrl) {
-        ctrl = x_runtime_invoke(g_facade_get_ctrl, fac, NULL, &exc2);
-        if (exc2) ctrl = NULL;
-    }
-    static int logged = 0;
-    if (!logged) {
-        logged = 1;
-        void* cc = (ctrl && x_object_get_class) ? x_object_get_class(ctrl) : NULL;
-        LOG("push chain facade=%p ctrl=%p is_mui=%d exc=%p", fac, ctrl,
-            cc && cc == g_mui_cls, exc2);
-    }
+    void* e2 = NULL;
+    ctrl = x_runtime_invoke(g_facade_get_ctrl, fac, NULL, &e2);
+    if (dbg == 4) { LOG("push dbg: ctrl=%p exc=%p", ctrl, e2); dbg = 5; }
     if (!ctrl) return;
+    if (dbg == 5) { LOG("push dbg: click ctrl=%p", ctrl); dbg = 6; }
     void* e3 = NULL;
     x_runtime_invoke(g_mui_click, ctrl, NULL, &e3);
-    if (!logged) LOG("push click exc=%p", e3);
+    if (dbg == 6) { LOG("push dbg: click exc=%p", e3); dbg = 7; }
 }
 
 
