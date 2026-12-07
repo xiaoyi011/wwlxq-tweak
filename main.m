@@ -418,40 +418,66 @@ static void run_on_main(void (^block)(void)) {
     dispatch_async(dispatch_get_main_queue(), block);
 }
 
-// ---- 自动推关（函数调用兜底）：Facade.GetFacade(typeof(MainUICtrl)).OnClickMissionLev() ----
+// ---- 自动推关（函数调用兜底）：Facade.GetFacade(typeof(...)).GetCtrl() -> OnClickMissionLev() ----
 static void* g_mui_cls;
+static void* g_mui_facade_cls;
 static void* g_mui_click;
 static void* g_facade_get;
+static void* g_facade_get_ctrl;
 static void resolve_push_api(void) {
     if (g_mui_cls) return;
     if (!g_image) g_image = find_image("Assembly-CSharp");
     if (!g_image) return;
     g_mui_cls = class_of(g_image, "MainUICtrl");
+    g_mui_facade_cls = class_of(g_image, "MainUIFacade");
     if (g_mui_cls) g_mui_click = x_class_get_method_from_name(g_mui_cls, "OnClickMissionLev", 0);
     void* fc = class_of(g_image, "Facade");
-    if (fc) g_facade_get = x_class_get_method_from_name(fc, "GetFacade", 1);
-    LOG("push api: mui=%d click=%d facade=%d", g_mui_cls != NULL,
-        g_mui_click != NULL, g_facade_get != NULL);
+    if (fc) {
+        g_facade_get = x_class_get_method_from_name(fc, "GetFacade", 1);
+        g_facade_get_ctrl = x_class_get_method_from_name(fc, "GetCtrl", 0);
+    }
+    LOG("push api: mui=%d facade_cls=%d click=%d get=%d getctrl=%d", g_mui_cls != NULL,
+        g_mui_facade_cls != NULL, g_mui_click != NULL, g_facade_get != NULL,
+        g_facade_get_ctrl != NULL);
+}
+
+static void* awj_type_of(void* cls) {
+    if (!cls || !x_class_get_type || !x_type_get_object) return NULL;
+    void* t = x_class_get_type(cls);
+    return t ? x_type_get_object(t) : NULL;
+}
+
+static void* awj_facade_of(void* cls) {
+    void* to = awj_type_of(cls);
+    if (!to || !g_facade_get) return NULL;
+    void* params[1] = { to };
+    void* exc = NULL;
+    void* f = x_runtime_invoke(g_facade_get, NULL, params, &exc);
+    return exc ? NULL : f;
 }
 
 static void push_start(void) {
     resolve_push_api();
-    if (!g_mui_cls || !g_mui_click || !g_facade_get ||
-        !x_class_get_type || !x_type_get_object) return;
-    void* t = x_class_get_type(g_mui_cls);
-    void* typeObj = t ? x_type_get_object(t) : NULL;
-    if (!typeObj) return;
-    void* params[1] = { typeObj };
-    void* exc = NULL;
-    void* inst = x_runtime_invoke(g_facade_get, NULL, params, &exc);
-    static int logged = 0;
-    if (!inst || exc) {
-        if (!logged) { logged = 1; LOG("push start: inst=%p exc=%p", inst, exc); }
-        return;
+    if (!g_mui_click) return;
+    void* fac = awj_facade_of(g_mui_facade_cls);
+    if (!fac) fac = awj_facade_of(g_mui_cls);
+    void* ctrl = NULL;
+    void* exc2 = NULL;
+    if (fac && g_facade_get_ctrl) {
+        ctrl = x_runtime_invoke(g_facade_get_ctrl, fac, NULL, &exc2);
+        if (exc2) ctrl = NULL;
     }
-    void* e2 = NULL;
-    x_runtime_invoke(g_mui_click, inst, NULL, &e2);
-    if (!logged) { logged = 1; LOG("push start ok exc=%p", e2); }
+    static int logged = 0;
+    if (!logged) {
+        logged = 1;
+        void* cc = (ctrl && x_object_get_class) ? x_object_get_class(ctrl) : NULL;
+        LOG("push chain facade=%p ctrl=%p is_mui=%d exc=%p", fac, ctrl,
+            cc && cc == g_mui_cls, exc2);
+    }
+    if (!ctrl) return;
+    void* e3 = NULL;
+    x_runtime_invoke(g_mui_click, ctrl, NULL, &e3);
+    if (!logged) LOG("push click exc=%p", e3);
 }
 
 
