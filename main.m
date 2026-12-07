@@ -74,6 +74,8 @@ static void             (*x_field_get_value)(void*, void*, void*);
 static void             (*x_field_set_value)(void*, void*, void*);
 static void*            (*x_string_new)(const char*);
 static void*            (*x_runtime_invoke)(void*, void*, void**, void**);
+static void*            (*x_class_get_type)(void*);
+static void*            (*x_type_get_object)(void*);
 
 static void lic_post(NSString* path, NSDictionary* body, void (^cb)(NSDictionary*));
 static NSString* awj_device_id(void);
@@ -109,6 +111,8 @@ static int resolve_api(void) {
     RESOLVE(x_field_get_value, "il2cpp_field_get_value");
     RESOLVE(x_field_set_value, "il2cpp_field_set_value");
     RESOLVE(x_runtime_invoke, "il2cpp_runtime_invoke");
+    RESOLVE(x_class_get_type, "il2cpp_class_get_type");
+    RESOLVE(x_type_get_object, "il2cpp_type_get_object");
     RESOLVE(x_string_new, "il2cpp_string_new");
     return x_domain_get && x_runtime_invoke && x_class_from_name;
 }
@@ -414,6 +418,42 @@ static void run_on_main(void (^block)(void)) {
     dispatch_async(dispatch_get_main_queue(), block);
 }
 
+// ---- 自动推关（函数调用兜底）：Facade.GetFacade(typeof(MainUICtrl)).OnClickMissionLev() ----
+static void* g_mui_cls;
+static void* g_mui_click;
+static void* g_facade_get;
+static void resolve_push_api(void) {
+    if (g_mui_cls) return;
+    if (!g_image) g_image = find_image("Assembly-CSharp");
+    if (!g_image) return;
+    g_mui_cls = class_of(g_image, "MainUICtrl");
+    if (g_mui_cls) g_mui_click = x_class_get_method_from_name(g_mui_cls, "OnClickMissionLev", 0);
+    void* fc = class_of(g_image, "Facade");
+    if (fc) g_facade_get = x_class_get_method_from_name(fc, "GetFacade", 1);
+    LOG("push api: mui=%d click=%d facade=%d", g_mui_cls != NULL,
+        g_mui_click != NULL, g_facade_get != NULL);
+}
+
+static void push_start(void) {
+    resolve_push_api();
+    if (!g_mui_cls || !g_mui_click || !g_facade_get ||
+        !x_class_get_type || !x_type_get_object) return;
+    void* t = x_class_get_type(g_mui_cls);
+    void* typeObj = t ? x_type_get_object(t) : NULL;
+    if (!typeObj) return;
+    void* params[1] = { typeObj };
+    void* exc = NULL;
+    void* inst = x_runtime_invoke(g_facade_get, NULL, params, &exc);
+    static int logged = 0;
+    if (!inst || exc) {
+        if (!logged) { logged = 1; LOG("push start: inst=%p exc=%p", inst, exc); }
+        return;
+    }
+    void* e2 = NULL;
+    x_runtime_invoke(g_mui_click, inst, NULL, &e2);
+    if (!logged) { logged = 1; LOG("push start ok exc=%p", e2); }
+}
+
 
 static void* auto_thread(void* arg) {
     (void)arg;
@@ -438,6 +478,7 @@ static void* auto_thread(void* arg) {
         if (g_push) {
             run_on_main(^{ do_win(); });
             if (!g_awj_panel) {   // 面板开着时点不到游戏，还会误触面板按钮
+                if ((tick % 2) == 0) run_on_main(^{ push_start(); });          // 函数调用兜底
                 if ((tick % 2) == 0) run_on_main(^{ awj_tap_ratio(0.50f, 0.845f); });
                 if ((tick % 5) == 3) run_on_main(^{ awj_tap_ratio(0.50f, 0.88f); });
             }
@@ -464,15 +505,21 @@ static UIWindowScene* awj_scene(void) {
 typedef struct __IOHIDEvent* IOHIDEventRef;
 typedef IOHIDEventRef (*FnCreateFinger)(CFAllocatorRef, uint64_t, uint32_t,
                                         uint32_t, uint32_t, int, double, double, double);
+typedef IOHIDEventRef (*FnCreateDigitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t,
+                                           uint32_t, uint32_t, uint32_t,
+                                           double, double, double, double, double,
+                                           int, int);
 static FnCreateFinger g_create_finger;
+static FnCreateDigitizer g_create_digitizer;
 static void (*g_hid_set_int)(IOHIDEventRef, uint32_t, long long);
 
 static void ensure_hid(void) {
-    if (g_create_finger) return;
+    if (g_create_finger || g_create_digitizer) return;
     void* h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
     if (!h) h = dlopen("/System/Library/PrivateFrameworks/IOKit.framework/IOKit", RTLD_LAZY);
     if (!h) return;
     g_create_finger = (FnCreateFinger)dlsym(h, "IOHIDEventCreateDigitizerFingerEvent");
+    g_create_digitizer = (FnCreateDigitizer)dlsym(h, "IOHIDEventCreateDigitizerEvent");
     g_hid_set_int = (void (*)(IOHIDEventRef, uint32_t, long long))
                     dlsym(h, "IOHIDEventSetIntegerValue");
 }
@@ -491,14 +538,33 @@ static UIWindow* awj_key_window(void) {
     return UIApplication.sharedApplication.windows.firstObject;
 }
 
+static IOHIDEventRef awj_make_touch(double x, double y, int down) {
+    uint64_t ts = mach_absolute_time();
+    IOHIDEventRef ev = NULL;
+    if (g_create_finger) {
+        ev = g_create_finger(kCFAllocatorDefault, ts, 0, 2, 3, down ? 1 : 0, x, y, 0);
+    }
+    if (!ev && g_create_digitizer) {
+        // kIOHIDDigitizerTransducerTypeHand=3, Range(1)|Touch(2)=3
+        ev = g_create_digitizer(kCFAllocatorDefault, ts, 3, 0, 1, 3, 0,
+                                x, y, 0, 0, 0, 1, down ? 1 : 0);
+    }
+    if (ev && g_hid_set_int) {
+        // kIOHIDEventFieldDigitizerIsDisplayIntegrated = (11<<16)+25
+        g_hid_set_int(ev, 0xB0019, 1);
+    }
+    return ev;
+}
+
 static void awj_tap_ratio(float rx, float ry) {
     ensure_hid();
     UIApplication* app = UIApplication.sharedApplication;
-    if (!g_create_finger || ![app respondsToSelector:@selector(_enqueueHIDEvent:)]) {
+    if ((!g_create_digitizer && !g_create_finger) ||
+        ![app respondsToSelector:@selector(_enqueueHIDEvent:)]) {
         static int once = 0;
-        if (!once) { once = 1; LOG("tap: injector missing (create=%d enq=%d)",
-                                   g_create_finger != NULL,
-                                   [app respondsToSelector:@selector(_enqueueHIDEvent:)]); }
+        if (!once) { once = 1; LOG("tap: injector missing (dig=%d finger=%d enq=%d)",
+            g_create_digitizer != NULL, g_create_finger != NULL,
+            [app respondsToSelector:@selector(_enqueueHIDEvent:)]); }
         return;
     }
     UIWindow* w = awj_key_window();
@@ -506,19 +572,17 @@ static void awj_tap_ratio(float rx, float ry) {
     CGSize sz = w.bounds.size;
     if (sz.width < 10 || sz.height < 10) return;
     double x = sz.width * rx, y = sz.height * ry;
-    // kIOHIDDigitizerEventRange(1) | kIOHIDDigitizerEventTouch(2)
-    IOHIDEventRef down = g_create_finger(kCFAllocatorDefault, mach_absolute_time(),
-                                         0, 2, 3, 1, x, y, 0);
-    if (down) {
-        [app _enqueueHIDEvent:down];
-        CFRelease(down);
-    }
+    IOHIDEventRef down = awj_make_touch(x, y, 1);
+    int ok = 0;
+    if (down) { [app _enqueueHIDEvent:down]; CFRelease(down); ok = 1; }
     usleep(30000);
-    IOHIDEventRef up = g_create_finger(kCFAllocatorDefault, mach_absolute_time(),
-                                       0, 2, 3, 0, x, y, 0);
-    if (up) {
-        [app _enqueueHIDEvent:up];
-        CFRelease(up);
+    IOHIDEventRef up = awj_make_touch(x, y, 0);
+    if (up) { [app _enqueueHIDEvent:up]; CFRelease(up); }
+    static long last = 0;
+    long now = (long)time(NULL);
+    if (now != last) {
+        last = now;
+        LOG("tap %.0fx%.0f at %.0f,%.0f ok=%d", (double)sz.width, (double)sz.height, x, y, ok);
     }
 }
 
