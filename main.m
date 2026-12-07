@@ -30,6 +30,7 @@ static void gm_call2(int idx, int quiet);
 static void lic_activate_dialog(UIViewController* vc, void (^done)(BOOL, NSString*));
 static void do_set_speed(float rate);
 static void awj_tap_ratio(float rx, float ry);
+static void awj_toggle_panel(void);
 
 static volatile float g_spd_saved = 0;  // 记忆的加速倍率（>1 自动应用）
 static volatile int g_t_sp  = 0;   // 无限银币/SP（持续，按钮 0）
@@ -436,8 +437,10 @@ static void* auto_thread(void* arg) {
         // 自动推关：与安卓版同一套节奏（300ms 胜利 / 0.6s 开始挑战 / 1.5s 返回）
         if (g_push) {
             run_on_main(^{ do_win(); });
-            if ((tick % 2) == 0) run_on_main(^{ awj_tap_ratio(0.696f, 0.845f); });
-            if ((tick % 5) == 3) run_on_main(^{ awj_tap_ratio(0.50f, 0.88f); });
+            if (!g_awj_panel) {   // 面板开着时点不到游戏，还会误触面板按钮
+                if ((tick % 2) == 0) run_on_main(^{ awj_tap_ratio(0.50f, 0.845f); });
+                if ((tick % 5) == 3) run_on_main(^{ awj_tap_ratio(0.50f, 0.88f); });
+            }
         }
         usleep(300000);
     }
@@ -1345,6 +1348,10 @@ static void awj_toggle_panel(void) {
         ensure_hid();
         LOG("push=%d tap=%d enq=%d", g_push, g_create_finger != NULL,
             [UIApplication.sharedApplication respondsToSelector:@selector(_enqueueHIDEvent:)]);
+        if (g_push && g_awj_panel) {       // 开推关就收起面板，否则点击全被面板吃掉
+            LOG("push: close panel");
+            awj_toggle_panel();
+        }
     }] forControlEvents:UIControlEventTouchUpInside];
 
     volatile int* tflags[2] = { &g_t_sp, &g_t_inv };
