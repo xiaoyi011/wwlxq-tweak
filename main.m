@@ -15,7 +15,6 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <dispatch/dispatch.h>
-#include <mach/mach_time.h>
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 
@@ -29,8 +28,6 @@ static void awj_build_ui(void);
 static void gm_call2(int idx, int quiet);
 static void lic_activate_dialog(UIViewController* vc, void (^done)(BOOL, NSString*));
 static void do_set_speed(float rate);
-static void awj_tap_ratio(float rx, float ry);
-static void awj_toggle_panel(void);
 
 static volatile float g_spd_saved = 0;  // 记忆的加速倍率（>1 自动应用）
 static volatile int g_t_sp  = 0;   // 无限银币/SP（持续，按钮 0）
@@ -74,8 +71,6 @@ static void             (*x_field_get_value)(void*, void*, void*);
 static void             (*x_field_set_value)(void*, void*, void*);
 static void*            (*x_string_new)(const char*);
 static void*            (*x_runtime_invoke)(void*, void*, void**, void**);
-static void*            (*x_class_get_type)(void*);
-static void*            (*x_type_get_object)(void*);
 
 static void lic_post(NSString* path, NSDictionary* body, void (^cb)(NSDictionary*));
 static NSString* awj_device_id(void);
@@ -111,8 +106,6 @@ static int resolve_api(void) {
     RESOLVE(x_field_get_value, "il2cpp_field_get_value");
     RESOLVE(x_field_set_value, "il2cpp_field_set_value");
     RESOLVE(x_runtime_invoke, "il2cpp_runtime_invoke");
-    RESOLVE(x_class_get_type, "il2cpp_class_get_type");
-    RESOLVE(x_type_get_object, "il2cpp_type_get_object");
     RESOLVE(x_string_new, "il2cpp_string_new");
     return x_domain_get && x_runtime_invoke && x_class_from_name;
 }
@@ -128,9 +121,6 @@ static void* g_f_hero_input;       // BattleDebugActionView.placeHeroInput
 static void* g_m_unlock_grid;      // BattleDebugActionView.OnUnlockAllGridClick
 static void* g_bpvp_field;         // BaseViewExtend.battlePvpProxy (static)
 static void* g_m_set_result;       // BattlePvpProxy.SetBattleResult(BattleResult, bool)
-static void* g_f_enemy_life;       // BattlePvpProxy.enemyLife
-static void* g_f_enemy_life_enc;   // BattlePvpProxy.enemyLifeEncrypt
-static void* g_f_battle_result;    // BattlePvpProxy.result
 static void* g_bproxy_field;       // BattlePvpProxy.battleProxy (instance)
 static void* g_f_pet_wave_time;             // protectPetWaveStartTime
 static void* g_m_is_pvp;           // BattleProxy.IsPvp()
@@ -246,11 +236,6 @@ static int resolve_game(void) {
         g_m_set_result = x_class_get_method_from_name(bpp, "SetBattleResult", 2);
         g_bproxy_field = x_class_get_field_from_name(bpp, "battleProxy");
         g_f_pet_wave_time = x_class_get_field_from_name(bpp, "protectPetWaveStartTime");
-        g_f_enemy_life = x_class_get_field_from_name(bpp, "enemyLife");
-        g_f_enemy_life_enc = x_class_get_field_from_name(bpp, "enemyLifeEncrypt");
-        g_f_battle_result = x_class_get_field_from_name(bpp, "result");
-        LOG("win fields: life=%d enc=%d result=%d", g_f_enemy_life != NULL,
-            g_f_enemy_life_enc != NULL, g_f_battle_result != NULL);
     }
     if (bp) g_m_is_pvp = x_class_get_method_from_name(bp, "IsPvp", 0);
 
@@ -324,7 +309,6 @@ static void invoke0(void* method, void* obj, const char* what) {
 
 // ---------------- 命令 ----------------
 static volatile int g_auto = 0;
-static volatile int g_push = 0;   // 自动推关（安卓同款节奏）
 static volatile int g_pending = 0;
 
 
@@ -351,23 +335,7 @@ static int is_pvp_battle(void) {
     return *(uint8_t*)r ? 1 : 0;
 }
 
-// 安卓同款：直接写 BattlePvpProxy.enemyLife=0 / enemyLifeEncrypt / result=win
-static int raw_win(void) {
-    if (!g_bpvp_field || !g_f_enemy_life || !g_f_enemy_life_enc || !x_field_set_value) return 0;
-    void* proxy = NULL;
-    x_field_static_get_value(g_bpvp_field, &proxy);
-    if (!proxy) return 0;
-    int32_t enc = 1;
-    int64_t life = 0;
-    int32_t res = 1;
-    x_field_set_value(proxy, g_f_enemy_life_enc, &enc);
-    x_field_set_value(proxy, g_f_enemy_life, &life);
-    if (g_f_battle_result) x_field_set_value(proxy, g_f_battle_result, &res);
-    return 1;
-}
-
 static void do_win(void) {
-    if (raw_win()) { LOG("win: raw applied"); return; }
     int pvp = is_pvp_battle();
     LOG("win: pvp=%d", pvp);
 
@@ -418,100 +386,27 @@ static void run_on_main(void (^block)(void)) {
     dispatch_async(dispatch_get_main_queue(), block);
 }
 
-// ---- 自动推关（函数调用兜底）：Facade.GetFacade(typeof(...)).GetCtrl() -> OnClickMissionLev() ----
-static void* g_mui_cls;
-static void* g_mui_facade_cls;
-static void* g_mui_click;
-static void* g_facade_get;
-static void* g_facade_get_ctrl;
-static void resolve_push_api(void) {
-    if (g_mui_cls) return;
-    if (!g_image) g_image = find_image("Assembly-CSharp");
-    if (!g_image) return;
-    g_mui_cls = class_of(g_image, "MainUICtrl");
-    g_mui_facade_cls = class_of(g_image, "MainUIFacade");
-    if (g_mui_cls) g_mui_click = x_class_get_method_from_name(g_mui_cls, "OnClickMissionLev", 0);
-    void* fc = class_of(g_image, "Facade");
-    if (fc) {
-        g_facade_get = x_class_get_method_from_name(fc, "GetFacade", 1);
-        g_facade_get_ctrl = x_class_get_method_from_name(fc, "GetCtrl", 0);
-    }
-    LOG("push api: mui=%d facade_cls=%d click=%d get=%d getctrl=%d", g_mui_cls != NULL,
-        g_mui_facade_cls != NULL, g_mui_click != NULL, g_facade_get != NULL,
-        g_facade_get_ctrl != NULL);
-}
-
-static void* awj_type_of(void* cls) {
-    if (!cls || !x_class_get_type || !x_type_get_object) return NULL;
-    void* t = x_class_get_type(cls);
-    return t ? x_type_get_object(t) : NULL;
-}
-
-static void* awj_facade_of(void* cls) {
-    void* to = awj_type_of(cls);
-    if (!to || !g_facade_get) return NULL;
-    void* params[1] = { to };
-    void* exc = NULL;
-    void* f = x_runtime_invoke(g_facade_get, NULL, params, &exc);
-    return exc ? NULL : f;
-}
-
-static void push_start(void) {
-    resolve_push_api();
-    if (!g_mui_click) return;
-    static int step = 0;
-    void* to = awj_type_of(g_mui_facade_cls);
-    if (!to) { if (step < 1) { LOG("push dbg: no type"); step = 1; } return; }
-    void* fac = NULL;
-    void* exc = NULL;
-    if (g_facade_get) {
-        void* p[1] = { to };
-        fac = x_runtime_invoke(g_facade_get, NULL, p, &exc);
-    }
-    if (step < 2) { LOG("push dbg: fac=%p exc=%p", fac, exc); step = 2; }
-    if (!fac || !g_facade_get_ctrl) return;
-    if (step < 3) { LOG("push dbg: call GetCtrl fac=%p", fac); step = 3; }
-    void* ctrl = x_runtime_invoke(g_facade_get_ctrl, fac, NULL, NULL);
-    if (step < 4) { LOG("push dbg: ctrl=%p", ctrl); step = 4; }
-    if (!ctrl) return;
-    void* cc = x_object_get_class ? x_object_get_class(ctrl) : NULL;
-    if (step < 5) { LOG("push dbg: ctrl cls=%p is_mui=%d", cc, cc == g_mui_cls); step = 5; }
-    if (cc != g_mui_cls) return;   // 不是 MainUICtrl 就不乱调，先保命
-    void* e3 = NULL;
-    x_runtime_invoke(g_mui_click, ctrl, NULL, &e3);
-    if (step < 6) { LOG("push dbg: click exc=%p", e3); step = 6; }
-}
-
 
 static void* auto_thread(void* arg) {
     (void)arg;
     int tick = 0;
     while (1) {
         tick++;
-        if (g_auto && (tick & 1) == 0) {              // ~600ms
+        if (g_auto) {
             g_pending = 1;
             run_on_main(^{
                 if (g_pending) { g_pending = 0; do_clear(); }
             });
         }
-        if (g_t_sp && (tick & 1) == 0) {              // ~600ms
-            run_on_main(^{ gm_call2(0, 1); });        // 无限银币
+        if (g_t_sp) {
+            run_on_main(^{ gm_call2(0, 1); });      // 无限银币
         }
-        if (tick % 7 == 0) {                          // ~2.1 秒
+        if (tick % 4 == 0) {                         // 每 2 秒
             if (g_t_inv) run_on_main(^{ gm_call2(1, 1); });   // 无敌
             if (g_spd_saved > 1.01f)
                 run_on_main(^{ do_set_speed(g_spd_saved); }); // 记忆的战斗加速自动生效
         }
-        // 自动推关：与安卓版同一套节奏（300ms 胜利 / 0.6s 开始挑战 / 1.5s 返回）
-        if (g_push) {
-            run_on_main(^{ do_win(); });
-            if (!g_awj_panel) {   // 面板开着时点不到游戏，还会误触面板按钮
-                if ((tick % 2) == 0) run_on_main(^{ push_start(); });          // 函数调用兜底
-                if ((tick % 2) == 0) run_on_main(^{ awj_tap_ratio(0.50f, 0.845f); });
-                if ((tick % 5) == 3) run_on_main(^{ awj_tap_ratio(0.50f, 0.88f); });
-            }
-        }
-        usleep(300000);
+        usleep(500000);
     }
     return NULL;
 }
@@ -527,91 +422,6 @@ static UIWindowScene* awj_scene(void) {
             return (UIWindowScene*)s;
     }
     return nil;
-}
-
-// ---- 自动推关：往游戏窗口注入点击（安卓 tapRatio 的 iOS 版） ----
-typedef struct __IOHIDEvent* IOHIDEventRef;
-typedef IOHIDEventRef (*FnCreateFinger)(CFAllocatorRef, uint64_t, uint32_t,
-                                        uint32_t, uint32_t, int, double, double, double);
-typedef IOHIDEventRef (*FnCreateDigitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t,
-                                           uint32_t, uint32_t, uint32_t,
-                                           double, double, double, double, double,
-                                           int, int);
-static FnCreateFinger g_create_finger;
-static FnCreateDigitizer g_create_digitizer;
-static void (*g_hid_set_int)(IOHIDEventRef, uint32_t, long long);
-
-static void ensure_hid(void) {
-    if (g_create_finger || g_create_digitizer) return;
-    void* h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-    if (!h) h = dlopen("/System/Library/PrivateFrameworks/IOKit.framework/IOKit", RTLD_LAZY);
-    if (!h) return;
-    g_create_finger = (FnCreateFinger)dlsym(h, "IOHIDEventCreateDigitizerFingerEvent");
-    g_create_digitizer = (FnCreateDigitizer)dlsym(h, "IOHIDEventCreateDigitizerEvent");
-    g_hid_set_int = (void (*)(IOHIDEventRef, uint32_t, long long))
-                    dlsym(h, "IOHIDEventSetIntegerValue");
-}
-
-@interface UIApplication (AWJHIDEvent)
-- (void)_enqueueHIDEvent:(IOHIDEventRef)event;
-@end
-
-static UIWindow* awj_key_window(void) {
-    UIWindowScene* sc = awj_scene();
-    if (sc) {
-        for (UIWindow* w in sc.windows) if (w.isKeyWindow) return w;
-        if (sc.windows.count > 0) return sc.windows.firstObject;
-    }
-    for (UIWindow* w in UIApplication.sharedApplication.windows) if (w.isKeyWindow) return w;
-    return UIApplication.sharedApplication.windows.firstObject;
-}
-
-static IOHIDEventRef awj_make_touch(double x, double y, int down) {
-    uint64_t ts = mach_absolute_time();
-    IOHIDEventRef ev = NULL;
-    if (g_create_finger) {
-        ev = g_create_finger(kCFAllocatorDefault, ts, 0, 2, 3, down ? 1 : 0, x, y, 0);
-    }
-    if (!ev && g_create_digitizer) {
-        // kIOHIDDigitizerTransducerTypeHand=3, Range(1)|Touch(2)=3
-        ev = g_create_digitizer(kCFAllocatorDefault, ts, 3, 0, 1, 3, 0,
-                                x, y, 0, 0, 0, 1, down ? 1 : 0);
-    }
-    if (ev && g_hid_set_int) {
-        // kIOHIDEventFieldDigitizerIsDisplayIntegrated = (11<<16)+25
-        g_hid_set_int(ev, 0xB0019, 1);
-    }
-    return ev;
-}
-
-static void awj_tap_ratio(float rx, float ry) {
-    ensure_hid();
-    UIApplication* app = UIApplication.sharedApplication;
-    if ((!g_create_digitizer && !g_create_finger) ||
-        ![app respondsToSelector:@selector(_enqueueHIDEvent:)]) {
-        static int once = 0;
-        if (!once) { once = 1; LOG("tap: injector missing (dig=%d finger=%d enq=%d)",
-            g_create_digitizer != NULL, g_create_finger != NULL,
-            [app respondsToSelector:@selector(_enqueueHIDEvent:)]); }
-        return;
-    }
-    UIWindow* w = awj_key_window();
-    if (!w) return;
-    CGSize sz = w.bounds.size;
-    if (sz.width < 10 || sz.height < 10) return;
-    double x = sz.width * rx, y = sz.height * ry;
-    IOHIDEventRef down = awj_make_touch(x, y, 1);
-    int ok = 0;
-    if (down) { [app _enqueueHIDEvent:down]; CFRelease(down); ok = 1; }
-    usleep(30000);
-    IOHIDEventRef up = awj_make_touch(x, y, 0);
-    if (up) { [app _enqueueHIDEvent:up]; CFRelease(up); }
-    static long last = 0;
-    long now = (long)time(NULL);
-    if (now != last) {
-        last = now;
-        LOG("tap %.0fx%.0f at %.0f,%.0f ok=%d", (double)sz.width, (double)sz.height, x, y, ok);
-    }
 }
 
 static UIButton* awj_btn(NSString* title, UIColor* bg, void (^h)(void)) {
@@ -694,6 +504,7 @@ static NSString* g_lic_exp = nil;
 static NSString* g_lock_msg = nil;
 static int g_lock_alerted = 0;
 static int g_unbind_left = -1;
+static NSTimeInterval g_unbind_tap = 0;   // 双击解绑时间戳
 
 static NSString* awj_device_id(void) {
     NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
@@ -709,7 +520,7 @@ static NSString* awj_device_id(void) {
 static NSString* awj_base_url(void) {
     static NSString* cached = nil;
     if (cached) return cached;
-    cached = @"https://license.xiaoyiaa.top:8443";
+    cached = @"https://license.xiaoyiaa.top";
     return cached;
 }
 
@@ -1333,7 +1144,7 @@ static void awj_toggle_panel(void) {
     }
 
     CGFloat w = 300;
-    int gridItems = GM_BTN_COUNT + 7;   // 自动推关 / 自动清场 / PVP判胜 / 雷神 / 洛姬 / 扩建城墙 / 增加属性 + GM 按钮
+    int gridItems = GM_BTN_COUNT + 6;   // 自动清场 / PVP判胜 / 雷神 / 洛姬 / 扩建城墙 / 增加属性 + GM 按钮
     int gridRows = (gridItems + 1) / 2;
     CGFloat footerH = 36;
     CGFloat gridH = (CGFloat)gridRows * 46.0f;
@@ -1429,21 +1240,6 @@ static void awj_toggle_panel(void) {
         g_auto = !g_auto;
         autoBtn.backgroundColor = g_auto ? awj_on_color() : awj_off_color();
         LOG("auto=%d", g_auto);
-    }] forControlEvents:UIControlEventTouchUpInside];
-
-    UIButton* pushBtn = awj_btn(@"自动推关", awj_off_color(), ^{});
-    pushBtn.backgroundColor = g_push ? awj_on_color() : awj_off_color();
-    place(pushBtn);
-    [pushBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
-        g_push = !g_push;
-        pushBtn.backgroundColor = g_push ? awj_on_color() : awj_off_color();
-        ensure_hid();
-        LOG("push=%d tap=%d enq=%d", g_push, g_create_finger != NULL,
-            [UIApplication.sharedApplication respondsToSelector:@selector(_enqueueHIDEvent:)]);
-        if (g_push && g_awj_panel) {       // 开推关就收起面板，否则点击全被面板吃掉
-            LOG("push: close panel");
-            awj_toggle_panel();
-        }
     }] forControlEvents:UIControlEventTouchUpInside];
 
     volatile int* tflags[2] = { &g_t_sp, &g_t_inv };
@@ -1828,8 +1624,8 @@ static void awj_toggle_panel(void) {
     [footer addSubview:keyHint];
 
     NSString* unbindTitle = g_unbind_left >= 0
-        ? [NSString stringWithFormat:@"解绑(%d)", g_unbind_left]
-        : @"解绑";
+        ? [NSString stringWithFormat:@"双击解绑(%d)", g_unbind_left]
+        : @"双击解绑";
     UIButton* unbindBtn = awj_btn(unbindTitle, awj_off_color(), ^{});
     unbindBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     unbindBtn.layer.cornerRadius = 6;
@@ -1837,6 +1633,20 @@ static void awj_toggle_panel(void) {
     [footer addSubview:unbindBtn];
 
     [unbindBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction* a){
+        // 双击解绑：第一次点只提示，0.6 秒内再点一次才真正解绑
+        NSTimeInterval _now = [NSProcessInfo processInfo].systemUptime;
+        if (g_unbind_tap <= 0 || _now - g_unbind_tap > 0.6) {
+            g_unbind_tap = _now;
+            keyHint.text = @"再点一次确认解绑";
+            keyHint.textColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.32 alpha:1.0];
+            __weak UILabel* _wh = keyHint;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                _wh.text = @"音量键隐藏面板";
+                _wh.textColor = UIColor.whiteColor;
+            });
+            return;
+        }
+        g_unbind_tap = 0;
         NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
         NSString* tok = [d stringForKey:@"awj_license_key"];
         if (tok.length == 0) return;
@@ -1848,7 +1658,7 @@ static void awj_toggle_panel(void) {
                 g_lic_exp = nil;
                 if (r[@"unbind_left"]) {
                     g_unbind_left = [r[@"unbind_left"] intValue];
-                    [unbindBtn setTitle:[NSString stringWithFormat:@"解绑(%d)", g_unbind_left]
+                    [unbindBtn setTitle:[NSString stringWithFormat:@"双击解绑(%d)", g_unbind_left]
                                forState:UIControlStateNormal];
                 }
                 [weakLic setTitle:@"未激活，点此输入卡密" forState:UIControlStateNormal];
